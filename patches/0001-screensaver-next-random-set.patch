@@ -1,0 +1,266 @@
+From 2f3d6c1bdacb02bc29b15729ffe06a8330fce90e Mon Sep 17 00:00:00 2001
+From: limekiln <24456286+limekiln@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 19:11:08 +0100
+Subject: [PATCH] feat(screensaver): load the next random set after the current
+ one has been shown
+
+Once every photo of the current set has been on screen, the next slide
+asks /screensaver/photos for a fresh random set and continues with it.
+No dedup across sets. A failed or empty answer keeps the current set and
+retries after another full round. Refs discussion #2984.
+---
+ public/components/photo-screensaver.js |  35 ++++-
+ test/test-screensaver-idle.js          |   4 +-
+ test/test-screensaver-refill.js        | 169 +++++++++++++++++++++++++
+ 3 files changed, 205 insertions(+), 3 deletions(-)
+ create mode 100644 test/test-screensaver-refill.js
+
+diff --git a/public/components/photo-screensaver.js b/public/components/photo-screensaver.js
+index a772b0f..2f93b39 100644
+--- a/public/components/photo-screensaver.js
++++ b/public/components/photo-screensaver.js
+@@ -115,7 +115,7 @@ async function start() {
+   try {
+     const [payload] = await Promise.all([api.get('/screensaver/photos'), ensureStyle(STYLE)]);
+     if (currentRun !== run) return false;
+-    const photos = payload?.data?.photos || [];
++    let photos = payload?.data?.photos || [];
+     if (!payload?.data?.enabled || !photos.length) return false;
+ 
+     overlay = document.createElement('div');
+@@ -160,10 +160,41 @@ async function start() {
+       else delete overlay.dataset.night;
+     };
+     markNight();
+-    const show = () => {
++    // NEXT RANDOM SET (fork, discussion #2984). Once every photo of the
++    // current set has been on screen, the next slide asks the server for a
++    // fresh random set and starts it. No dedup: the new set may repeat photos
++    // of the old one. A failed or empty answer keeps the current set and
++    // tries again after another full round.
++    let shown = 0;
++    let refilling = false;
++    const refill = async () => {
++      refilling = true;
++      try {
++        const next = await api.get('/screensaver/photos');
++        if (currentRun !== run || !overlay) return;
++        const fresh = next?.data?.photos || [];
++        if (next?.data?.enabled && fresh.length) {
++          photos = fresh;
++          index = 0;
++        }
++      } catch {
++        // Keep the current set.
++      } finally {
++        shown = 0;
++        refilling = false;
++      }
++    };
++    const show = async () => {
+       if (!overlay) return;
++      if (shown >= photos.length) {
++        // A request slower than one slide keeps the current photo up.
++        if (refilling) return;
++        await refill();
++        if (currentRun !== run || !overlay) return;
++      }
+       markNight();
+       const photo = photos[index++ % photos.length];
++      shown += 1;
+       image.classList.remove('photo-screensaver__visible');
+       image.onload = () => image.classList.add('photo-screensaver__visible');
+       image.src = `/api/v1/screensaver/photos/${encodeURIComponent(photo.id)}`;
+diff --git a/test/test-screensaver-idle.js b/test/test-screensaver-idle.js
+index d47a9a1..e47a763 100644
+--- a/test/test-screensaver-idle.js
++++ b/test/test-screensaver-idle.js
+@@ -399,7 +399,9 @@ test('a change while the admin preview is open leaves the preview alone', async
+   await freshCase();
+   const opened = preview();
+   assert.equal(requests.length, 1);
+-  requests[0].resolve(PHOTOS);
++  // Fork (#2984): a set that does not run out within the 15 minutes below,
++  // so the only request that could follow is a second idle start.
++  requests[0].resolve({ data: { enabled: true, photos: Array.from({ length: 60 }, (_, i) => ({ id: `p${i}` })) } });
+   assert.equal(await opened, true);
+   assert.equal(overlays(), 1);
+ 
+diff --git a/test/test-screensaver-refill.js b/test/test-screensaver-refill.js
+new file mode 100644
+index 0000000..1da4a40
+--- /dev/null
++++ b/test/test-screensaver-refill.js
+@@ -0,0 +1,169 @@
++/**
++ * Test: the screensaver asks for the next random set (fork, discussion #2984)
++ * Purpose: Once every photo of the current set has been on screen, the next
++ *          slide fetches a new random set from /screensaver/photos and
++ *          continues with it. A failed answer keeps the current set and tries
++ *          again after another full round. An answer that arrives after the
++ *          screensaver was dismissed changes nothing.
++ * Run: node --loader ./test/test-browser-loader.mjs --test test/test-screensaver-refill.js
++ */
++
++import test, { mock } from 'node:test';
++import assert from 'node:assert/strict';
++
++const SLIDE_MS = 20_000;
++const IDLE_MS = 300_000;
++const listeners = {};
++const requests = [];
++
++function makeElement(tag) {
++  return {
++    tag,
++    className: '',
++    dataset: {},
++    children: [],
++    classList: { add() {}, remove() {} },
++    setAttribute() {},
++    append(...nodes) { this.children.push(...nodes); },
++    remove() {},
++  };
++}
++
++const body = {
++  children: [],
++  append(node) {
++    this.children.push(node);
++    node.remove = () => { this.children = this.children.filter((child) => child !== node); };
++  },
++};
++
++const flush = () => new Promise((resolve) => setImmediate(resolve));
++const overlay = () => body.children.find((node) => node.className === 'photo-screensaver');
++const shownId = () => decodeURIComponent(overlay().children.find((node) => node.tag === 'img').src.split('/').pop());
++const set = (...ids) => ({ data: { enabled: true, photos: ids.map((id) => ({ id })) } });
++const gesture = () => {
++  for (const handler of listeners.pointerdown) handler({ preventDefault() {}, stopImmediatePropagation() {} });
++};
++
++mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
++mock.method(Math, 'random', () => 0);
++globalThis.window = {
++  addEventListener: (name, handler) => { (listeners[name] ||= []).push(handler); },
++  yuvomi: { showToast() {} },
++};
++const pageRoot = {
++  dataset: {},
++  hasAttribute: () => false,
++  getAttribute: () => null,
++  setAttribute() {},
++};
++globalThis.document = {
++  documentElement: pageRoot,
++  body,
++  hidden: false,
++  createElement: makeElement,
++  addEventListener() {},
++  querySelectorAll: () => [],
++};
++globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
++globalThis.MutationObserver = class { observe() {} };
++globalThis.__apiStub = {
++  get: (path) => new Promise((resolve, reject) => { requests.push({ path, resolve, reject }); }),
++};
++
++const component = await import('../public/components/photo-screensaver.js');
++component.armScreensaver();
++
++async function openWith(photos) {
++  gesture();
++  requests.length = 0;
++  mock.timers.tick(IDLE_MS);
++  assert.equal(requests.length, 1, 'the idle start asks for the first set');
++  requests[0].resolve(photos);
++  await flush();
++  assert.ok(overlay(), 'the screensaver is showing');
++}
++
++async function nextSlide() {
++  mock.timers.tick(SLIDE_MS);
++  await flush();
++}
++
++test('after the last photo of the set, the next slide starts a new random set', async () => {
++  await openWith(set('a1', 'a2', 'a3'));
++  assert.equal(shownId(), 'a1');
++  await nextSlide();
++  assert.equal(shownId(), 'a2');
++  await nextSlide();
++  assert.equal(shownId(), 'a3');
++  assert.equal(requests.length, 1, 'no new request while the set is still running');
++
++  await nextSlide();
++  assert.equal(requests.length, 2, 'the slide after the last photo asks for the next set');
++  assert.equal(requests[1].path, '/screensaver/photos');
++  assert.equal(shownId(), 'a3', 'the last photo stays up until the answer is there');
++  requests[1].resolve(set('b1', 'b2'));
++  await flush();
++  assert.equal(shownId(), 'b1', 'the new set starts at once');
++
++  await nextSlide();
++  assert.equal(shownId(), 'b2');
++  await nextSlide();
++  assert.equal(requests.length, 3, 'and the new set is refilled the same way');
++  requests[2].resolve(set('c1'));
++  await flush();
++  assert.equal(shownId(), 'c1');
++  gesture();
++});
++
++test('a failed refill keeps the current set and tries again after another round', async () => {
++  await openWith(set('a1', 'a2'));
++  await nextSlide();
++  assert.equal(shownId(), 'a2');
++  await nextSlide();
++  assert.equal(requests.length, 2);
++  requests[1].reject(new Error('Immich down'));
++  await flush();
++  assert.equal(shownId(), 'a1', 'the old set keeps running');
++
++  await nextSlide();
++  assert.equal(shownId(), 'a2');
++  assert.equal(requests.length, 2, 'no retry before another full round');
++  await nextSlide();
++  assert.equal(requests.length, 3, 'one round later it asks again');
++  requests[2].resolve({ data: { enabled: true, photos: [] } });
++  await flush();
++  assert.equal(shownId(), 'a1', 'an empty answer keeps the current set as well');
++  gesture();
++});
++
++test('a slow answer does not stack requests', async () => {
++  await openWith(set('a1'));
++  assert.equal(requests.length, 1, 'opening asks only once');
++  await nextSlide();
++  assert.equal(requests.length, 2);
++  await nextSlide();
++  await nextSlide();
++  assert.equal(requests.length, 2, 'no second request while the first is open');
++  assert.equal(shownId(), 'a1');
++  requests[1].resolve(set('b1'));
++  await flush();
++  assert.equal(shownId(), 'b1');
++  gesture();
++});
++
++test('an answer that arrives after the screensaver was dismissed changes nothing', async () => {
++  await openWith(set('a1', 'a2'));
++  await nextSlide();
++  await nextSlide();
++  assert.equal(requests.length, 2);
++  gesture();
++  assert.equal(overlay(), undefined, 'dismissed');
++  requests[1].resolve(set('late'));
++  await flush();
++  assert.equal(overlay(), undefined, 'the late set does not bring it back');
++
++  await openWith(set('n1', 'n2'));
++  assert.equal(shownId(), 'n1', 'the next start begins with its own set');
++  gesture();
++});
+-- 
+2.53.0
+
