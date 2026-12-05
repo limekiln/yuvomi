@@ -13,7 +13,7 @@ scheme (e.g. What's Up Docker with `^2\.\d+\.\d+$`) keep working. Only
 
 ## Patches
 
-All three change only the Immich photo screensaver.
+All four change only the Immich photo screensaver.
 
 - `0001-screensaver-next-random-set.patch`: once the screensaver has shown
   every photo of its random set, it loads a new random set instead of
@@ -23,6 +23,7 @@ All three change only the Immich photo screensaver.
 - `0003-screensaver-crossfade.patch`: the next photo fades in over the
   current one instead of fading out to black first. Either way the current
   photo stays until the next one has loaded.
+- `0004-screensaver-infinite-switch.patch`: makes 0001 switchable.
 
 Settings (server environment, e.g. in `.env`; a container restart applies
 them, invalid values fall back to the default and are logged once):
@@ -31,6 +32,7 @@ them, invalid values fall back to the default and are logged once):
 |---|---|---|
 | `SCREENSAVER_SLIDE_SECONDS` | `30` | whole seconds, 5 to 3600 (upstream: fixed 20) |
 | `SCREENSAVER_CROSSFADE` | `true` | `false`/`0`/`no`/`off` switches at once instead |
+| `SCREENSAVER_INFINITE` | `true` | `false`/`0`/`no`/`off` cycles the first random set until the screensaver closes (upstream behaviour) |
 
 Devices that ask for reduced motion get no fade in either case.
 

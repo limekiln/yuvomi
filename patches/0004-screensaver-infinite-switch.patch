@@ -1,0 +1,175 @@
+From ea4bcb9dd774e0c7bd8a1b9a74b7d06239270f23 Mon Sep 17 00:00:00 2001
+From: limekiln <24456286+limekiln@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:10:37 +0100
+Subject: [PATCH] feat(screensaver): SCREENSAVER_INFINITE switches the next
+ random set (default on)
+
+false cycles the first set until the screensaver closes, as upstream.
+The server sends infinite with the photo list; an answer without it
+keeps loading new sets.
+---
+ public/components/photo-screensaver.js |  6 ++++--
+ server/routes/screensaver.js           | 18 ++++++++++++-----
+ test/test-screensaver-display-route.js | 24 +++++++++++++++++++++--
+ test/test-screensaver-refill.js        | 27 +++++++++++++++++++++++++-
+ 4 files changed, 65 insertions(+), 10 deletions(-)
+
+diff --git a/public/components/photo-screensaver.js b/public/components/photo-screensaver.js
+index 444aee0..62c6658 100644
+--- a/public/components/photo-screensaver.js
++++ b/public/components/photo-screensaver.js
+@@ -184,7 +184,9 @@ async function start() {
+     // current set has been on screen, the next slide asks the server for a
+     // fresh random set and starts it. No dedup: the new set may repeat photos
+     // of the old one. A failed or empty answer keeps the current set and
+-    // tries again after another full round.
++    // tries again after another full round. SCREENSAVER_INFINITE=false on the
++    // server (infinite: false) cycles the first set instead, as upstream.
++    const infinite = payload.data.infinite !== false;
+     let shown = 0;
+     let refilling = false;
+     const refill = async () => {
+@@ -206,7 +208,7 @@ async function start() {
+     };
+     const show = async () => {
+       if (!overlay) return;
+-      if (shown >= photos.length) {
++      if (infinite && shown >= photos.length) {
+         // A request slower than one slide keeps the current photo up.
+         if (refilling) return;
+         await refill();
+diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
+index cfc1dd1..17274a7 100644
+--- a/server/routes/screensaver.js
++++ b/server/routes/screensaver.js
+@@ -46,17 +46,25 @@ function slideSeconds() {
+   return SLIDE_SECONDS_DEFAULT;
+ }
+ 
+-// SCREENSAVER_CROSSFADE: on unless set to false/0/no/off.
+-function crossfade() {
+-  const raw = String(process.env.SCREENSAVER_CROSSFADE ?? '').trim().toLowerCase();
++// A switch that is on unless set to false/0/no/off. Anything unclear keeps
++// it on and is logged once.
++function flagOn(name) {
++  const raw = String(process.env[name] ?? '').trim().toLowerCase();
+   if (!raw || ['true', '1', 'yes', 'on'].includes(raw)) return true;
+   if (['false', '0', 'no', 'off'].includes(raw)) return false;
+-  warnOnce(`SCREENSAVER_CROSSFADE="${raw}" is not true or false; fading.`);
++  warnOnce(`${name}="${raw}" is not true or false; keeping it on.`);
+   return true;
+ }
+ 
++// SCREENSAVER_CROSSFADE: fade the next photo in over the current one.
++// SCREENSAVER_INFINITE: load a new random set once the current one has been
++// shown; off = cycle the first set until the screensaver closes (upstream).
+ function displaySettings() {
+-  return { slideSeconds: slideSeconds(), crossfade: crossfade() };
++  return {
++    slideSeconds: slideSeconds(),
++    crossfade: flagOn('SCREENSAVER_CROSSFADE'),
++    infinite: flagOn('SCREENSAVER_INFINITE'),
++  };
+ }
+ 
+ function cfgSet(key, value) {
+diff --git a/test/test-screensaver-display-route.js b/test/test-screensaver-display-route.js
+index 7a806dd..b9a9697 100644
+--- a/test/test-screensaver-display-route.js
++++ b/test/test-screensaver-display-route.js
+@@ -1,6 +1,7 @@
+ /**
+  * Test: screensaver display settings on the server (fork)
+- * Purpose: SCREENSAVER_SLIDE_SECONDS and SCREENSAVER_CROSSFADE reach the
++ * Purpose: SCREENSAVER_SLIDE_SECONDS, SCREENSAVER_CROSSFADE and
++ *          SCREENSAVER_INFINITE reach the
+  *          browser with the photo list,
+  *          an invalid value falls back to the default instead of breaking the
+  *          screensaver, and the answer of an unconfigured server stays as it
+@@ -28,7 +29,7 @@ const server = app.listen(0, '127.0.0.1');
+ const baseUrl = await new Promise((r) => server.on('listening', () => r(`http://127.0.0.1:${server.address().port}`)));
+ test.after(() => server.close());
+ 
+-const ENV_KEYS = ['IMMICH_URL', 'IMMICH_API_KEY', 'IMMICH_SCREENSAVER_ALBUM_ID', 'SCREENSAVER_SLIDE_SECONDS', 'SCREENSAVER_CROSSFADE'];
++const ENV_KEYS = ['IMMICH_URL', 'IMMICH_API_KEY', 'IMMICH_SCREENSAVER_ALBUM_ID', 'SCREENSAVER_SLIDE_SECONDS', 'SCREENSAVER_CROSSFADE', 'SCREENSAVER_INFINITE'];
+ 
+ /** Runs `fn` with exactly these environment values and a stub Immich. */
+ async function withEnv(values, fn) {
+@@ -70,6 +71,7 @@ test('the photo list carries the slide interval, 30 s by default', async () => {
+     assert.equal(r.body.data.photos.length, 1);
+     assert.equal(r.body.data.slideSeconds, 30);
+     assert.equal(r.body.data.crossfade, true);
++    assert.equal(r.body.data.infinite, true);
+   });
+ });
+ 
+@@ -109,6 +111,24 @@ test('SCREENSAVER_CROSSFADE switches the fade off, anything unclear keeps it on'
+   }
+ });
+ 
++test('SCREENSAVER_INFINITE switches the next set off, anything unclear keeps it on', async () => {
++  await withEnv({ ...IMMICH, SCREENSAVER_INFINITE: 'false' }, async () => {
++    const data = (await photos()).body.data;
++    assert.equal(data.infinite, false);
++    assert.equal(data.crossfade, true, 'the other switch is independent');
++  });
++  for (const value of ['false', '0', 'NO', ' off ']) {
++    await withEnv({ SCREENSAVER_INFINITE: value }, () => {
++      assert.equal(__fork.displaySettings().infinite, false, `"${value}" -> off`);
++    });
++  }
++  for (const value of ['', 'true', '1', 'on', 'sometimes']) {
++    await withEnv({ SCREENSAVER_INFINITE: value }, () => {
++      assert.equal(__fork.displaySettings().infinite, true, `"${value}" -> on`);
++    });
++  }
++});
++
+ test('an unconfigured server answers exactly as upstream', async () => {
+   await withEnv({ SCREENSAVER_SLIDE_SECONDS: '45' }, async (immichCalls) => {
+     const r = await photos();
+diff --git a/test/test-screensaver-refill.js b/test/test-screensaver-refill.js
+index 682653a..eb44e1b 100644
+--- a/test/test-screensaver-refill.js
++++ b/test/test-screensaver-refill.js
+@@ -2,7 +2,8 @@
+  * Test: the screensaver asks for the next random set (fork, discussion #2984)
+  * Purpose: Once every photo of the current set has been on screen, the next
+  *          slide fetches a new random set from /screensaver/photos and
+- *          continues with it. A failed answer keeps the current set and tries
++ *          continues with it - unless the server sends infinite: false
++ *          (SCREENSAVER_INFINITE=false), which cycles the first set. A failed answer keeps the current set and tries
+  *          again after another full round. An answer that arrives after the
+  *          screensaver was dismissed changes nothing.
+  * Run: node --loader ./test/test-browser-loader.mjs --test test/test-screensaver-refill.js
+@@ -173,3 +174,27 @@ test('an answer that arrives after the screensaver was dismissed changes nothing
+   assert.equal(shownId(), 'n1', 'the next start begins with its own set');
+   gesture();
+ });
++
++test('infinite: false cycles the first set and never asks again', async () => {
++  await openWith({ data: { ...set('a1', 'a2').data, infinite: false } });
++  assert.equal(shownId(), 'a1');
++  await nextSlide();
++  assert.equal(shownId(), 'a2');
++  await nextSlide();
++  assert.equal(shownId(), 'a1', 'back to the first photo');
++  for (let i = 0; i < 6; i += 1) await nextSlide();
++  assert.equal(requests.length, 1, 'only the opening request');
++  gesture();
++});
++
++test('infinite: true and an answer without the field both refill', async () => {
++  for (const extra of [{ infinite: true }, {}]) {
++    await openWith({ data: { ...set('a1').data, ...extra } });
++    await nextSlide();
++    assert.equal(requests.length, 2, `refills with ${JSON.stringify(extra)}`);
++    requests[1].resolve(set('b1'));
++    await flush();
++    assert.equal(shownId(), 'b1');
++    gesture();
++  }
++});
+-- 
+2.53.0
+
