@@ -1,0 +1,341 @@
+From f1bffffe7a7e2f0b3bc591b9f67f4c4545e73529 Mon Sep 17 00:00:00 2001
+From: limekiln <24456286+limekiln@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:47:57 +0100
+Subject: [PATCH 3/3] feat(screensaver): crossfade between photos,
+ SCREENSAVER_CROSSFADE (default on)
+
+Two stacked images: the next photo loads behind the current one and
+comes to the front once loaded, fading in over it (1.2 s, the existing
+transition). SCREENSAVER_CROSSFADE=false switches at once instead. In
+both modes the current photo stays up until the next one has loaded.
+---
+ public/components/photo-screensaver.js | 33 +++++++--
+ public/styles/screensaver.css          | 21 ++++++
+ server/routes/screensaver.js           | 11 ++-
+ test/test-screensaver-display-route.js | 22 +++++-
+ test/test-screensaver-display.js       | 92 ++++++++++++++++++++++++++
+ test/test-screensaver-refill.js        |  8 ++-
+ 6 files changed, 179 insertions(+), 8 deletions(-)
+
+diff --git a/public/components/photo-screensaver.js b/public/components/photo-screensaver.js
+index 77d8c00..444aee0 100644
+--- a/public/components/photo-screensaver.js
++++ b/public/components/photo-screensaver.js
+@@ -27,6 +27,11 @@ function slideMs(data) {
+   const seconds = Number(data?.slideSeconds);
+   return Number.isInteger(seconds) && seconds >= 5 && seconds <= 3600 ? seconds * 1000 : SLIDE_MS;
+ }
++// Fork: how long the photo underneath stays visible after a switch. Well
++// past the 1.2 s fade in screensaver.css, so a slow device that starts the
++// fade late still fades over a photo, not over black; below the 5 s minimum
++// slide. If the next photo comes first anyway, the guard in show() keeps it.
++const FADE_MS = 3_000;
+ 
+ let idleTimer;
+ let slideTimer;
+@@ -141,8 +146,17 @@ async function start() {
+       stop();
+       rearm();
+     };
++    // CROSSFADE (fork). A second image behind the first: the next photo loads
++    // there and only comes to the front once it has loaded - fading in over
++    // the current one, or at once with SCREENSAVER_CROSSFADE=false. Either
++    // way there is no black screen between two photos.
++    if (payload.data.crossfade === false) overlay.classList.add('photo-screensaver--no-fade');
++    const backImage = document.createElement('img');
++    backImage.alt = '';
++    backImage.onerror = image.onerror;
++    let front = image;
+     const label = document.createElement('p');
+-    overlay.append(image, label);
++    overlay.append(image, backImage, label);
+     let clock = null;
+     if (isScreensaverClockOn()) {
+       clock = document.createElement('p');
+@@ -201,9 +215,20 @@ async function start() {
+       markNight();
+       const photo = photos[index++ % photos.length];
+       shown += 1;
+-      image.classList.remove('photo-screensaver__visible');
+-      image.onload = () => image.classList.add('photo-screensaver__visible');
+-      image.src = `/api/v1/screensaver/photos/${encodeURIComponent(photo.id)}`;
++      const current = front;
++      const next = current === image ? backImage : image;
++      next.onload = () => {
++        if (currentRun !== run || !overlay) return;
++        next.classList.add('photo-screensaver__front', 'photo-screensaver__visible');
++        current.classList.remove('photo-screensaver__front');
++        front = next;
++        // Hidden once the new photo covers it, so its next photo fades in
++        // from nothing rather than from a half-faded old one.
++        setTimeout(() => {
++          if (front !== current) current.classList.remove('photo-screensaver__visible');
++        }, FADE_MS);
++      };
++      next.src = `/api/v1/screensaver/photos/${encodeURIComponent(photo.id)}`;
+       label.textContent = caption(photo);
+       // Move the only persistent text so the screensaver itself has no fixed
+       // bright pixels that could cause burn-in.
+diff --git a/public/styles/screensaver.css b/public/styles/screensaver.css
+index 535f2df..859cbb8 100644
+--- a/public/styles/screensaver.css
++++ b/public/styles/screensaver.css
+@@ -27,6 +27,27 @@
+ 
+ .photo-screensaver img.photo-screensaver__visible { opacity: 1; }
+ 
++/* CROSSFADE (fork, photo-screensaver.js). Two images on top of each other:
++   the one with `__front` fades in over the other. The black background makes
++   each image cover the whole screen, so a narrower photo does not show the
++   previous one at its sides. The texts stay above both. Without the fade
++   (SCREENSAVER_CROSSFADE=false) the photo switches at once; the night
++   dimming still glides. Two classes, so it wins over the transition rules
++   further down; the media query leaves reduced motion as it is. */
++.photo-screensaver img {
++  position: absolute;
++  inset: 0;
++  background: #000;
++}
++
++.photo-screensaver img.photo-screensaver__front { z-index: 1; }
++
++.photo-screensaver p { z-index: 2; }
++
++@media (prefers-reduced-motion: no-preference) {
++  .photo-screensaver.photo-screensaver--no-fade img { transition: filter 2s ease; }
++}
++
+ .photo-screensaver p {
+   position: absolute;
+   margin: 0;
+diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
+index dbc3676..cfc1dd1 100644
+--- a/server/routes/screensaver.js
++++ b/server/routes/screensaver.js
+@@ -46,8 +46,17 @@ function slideSeconds() {
+   return SLIDE_SECONDS_DEFAULT;
+ }
+ 
++// SCREENSAVER_CROSSFADE: on unless set to false/0/no/off.
++function crossfade() {
++  const raw = String(process.env.SCREENSAVER_CROSSFADE ?? '').trim().toLowerCase();
++  if (!raw || ['true', '1', 'yes', 'on'].includes(raw)) return true;
++  if (['false', '0', 'no', 'off'].includes(raw)) return false;
++  warnOnce(`SCREENSAVER_CROSSFADE="${raw}" is not true or false; fading.`);
++  return true;
++}
++
+ function displaySettings() {
+-  return { slideSeconds: slideSeconds() };
++  return { slideSeconds: slideSeconds(), crossfade: crossfade() };
+ }
+ 
+ function cfgSet(key, value) {
+diff --git a/test/test-screensaver-display-route.js b/test/test-screensaver-display-route.js
+index d2c7d69..7a806dd 100644
+--- a/test/test-screensaver-display-route.js
++++ b/test/test-screensaver-display-route.js
+@@ -1,6 +1,7 @@
+ /**
+  * Test: screensaver display settings on the server (fork)
+- * Purpose: SCREENSAVER_SLIDE_SECONDS reaches the browser with the photo list,
++ * Purpose: SCREENSAVER_SLIDE_SECONDS and SCREENSAVER_CROSSFADE reach the
++ *          browser with the photo list,
+  *          an invalid value falls back to the default instead of breaking the
+  *          screensaver, and the answer of an unconfigured server stays as it
+  *          was. Immich is a stub - no request leaves this machine.
+@@ -27,7 +28,7 @@ const server = app.listen(0, '127.0.0.1');
+ const baseUrl = await new Promise((r) => server.on('listening', () => r(`http://127.0.0.1:${server.address().port}`)));
+ test.after(() => server.close());
+ 
+-const ENV_KEYS = ['IMMICH_URL', 'IMMICH_API_KEY', 'IMMICH_SCREENSAVER_ALBUM_ID', 'SCREENSAVER_SLIDE_SECONDS'];
++const ENV_KEYS = ['IMMICH_URL', 'IMMICH_API_KEY', 'IMMICH_SCREENSAVER_ALBUM_ID', 'SCREENSAVER_SLIDE_SECONDS', 'SCREENSAVER_CROSSFADE'];
+ 
+ /** Runs `fn` with exactly these environment values and a stub Immich. */
+ async function withEnv(values, fn) {
+@@ -68,6 +69,7 @@ test('the photo list carries the slide interval, 30 s by default', async () => {
+     assert.equal(r.body.data.enabled, true);
+     assert.equal(r.body.data.photos.length, 1);
+     assert.equal(r.body.data.slideSeconds, 30);
++    assert.equal(r.body.data.crossfade, true);
+   });
+ });
+ 
+@@ -91,6 +93,22 @@ test('an invalid interval falls back to 30 s', async () => {
+   }
+ });
+ 
++test('SCREENSAVER_CROSSFADE switches the fade off, anything unclear keeps it on', async () => {
++  await withEnv({ ...IMMICH, SCREENSAVER_CROSSFADE: 'false' }, async () => {
++    assert.equal((await photos()).body.data.crossfade, false);
++  });
++  for (const value of ['false', 'FALSE', '0', 'no', 'off', ' Off ']) {
++    await withEnv({ SCREENSAVER_CROSSFADE: value }, () => {
++      assert.equal(__fork.displaySettings().crossfade, false, `"${value}" -> off`);
++    });
++  }
++  for (const value of ['', 'true', '1', 'yes', 'on', 'maybe']) {
++    await withEnv({ SCREENSAVER_CROSSFADE: value }, () => {
++      assert.equal(__fork.displaySettings().crossfade, true, `"${value}" -> on`);
++    });
++  }
++});
++
+ test('an unconfigured server answers exactly as upstream', async () => {
+   await withEnv({ SCREENSAVER_SLIDE_SECONDS: '45' }, async (immichCalls) => {
+     const r = await photos();
+diff --git a/test/test-screensaver-display.js b/test/test-screensaver-display.js
+index 829ec1c..4b77c52 100644
+--- a/test/test-screensaver-display.js
++++ b/test/test-screensaver-display.js
+@@ -3,11 +3,15 @@
+  * Purpose: The component takes the slide interval from the /screensaver/photos
+  *          answer (SCREENSAVER_SLIDE_SECONDS on the server) and keeps
+  *          upstream's 20 seconds when the answer has none or an unusable one.
++ *          It switches between two stacked images: the next photo loads
++ *          behind and comes to the front only once it has loaded, fading
++ *          unless the server sends crossfade: false.
+  * Run: node --loader ./test/test-browser-loader.mjs --test test/test-screensaver-display.js
+  */
+ 
+ import test, { mock } from 'node:test';
+ import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
+ 
+ const IDLE_MS = 300_000;
+ const listeners = {};
+@@ -31,6 +35,7 @@ function makeElement(tag) {
+     get src() { return src; },
+     set src(value) { src = value; srcSets += 1; },
+     setAttribute() {},
++    has: (...names) => names.every((name) => classes.has(name)),
+     append(...nodes) { this.children.push(...nodes); },
+     remove() {},
+   };
+@@ -115,3 +120,90 @@ test('an unusable interval keeps 20 seconds as well', async () => {
+     gesture();
+   }
+ });
++
++const imagesOf = (node) => node.children.filter((child) => child.tag === 'img');
++const FRONT = 'photo-screensaver__front';
++const VISIBLE = 'photo-screensaver__visible';
++
++test('the next photo loads behind and comes to the front once it has loaded', async () => {
++  await openWith(photos());
++  const [a, b] = imagesOf(overlay());
++  assert.ok(a && b, 'two images');
++  assert.equal(typeof b.onerror, 'function', 'both images handle a failure');
++  assert.equal(b.onerror, a.onerror);
++
++  // The first photo goes into the second image.
++  assert.match(b.src, /\/screensaver\/photos\/p\d$/);
++  assert.equal(b.has(VISIBLE), false, 'not shown before it has loaded');
++  b.onload();
++  assert.ok(b.has(FRONT, VISIBLE), 'loaded: in front and fading in');
++
++  // The second photo goes into the other one; the first stays until then.
++  assert.equal(await slidesAfter(20_000), 1);
++  assert.match(a.src, /\/screensaver\/photos\/p\d$/);
++  assert.ok(b.has(FRONT, VISIBLE), 'the current photo stays while the next one loads');
++  a.onload();
++  assert.ok(a.has(FRONT, VISIBLE));
++  assert.equal(b.has(FRONT), false, 'the old photo goes behind');
++  assert.ok(b.has(VISIBLE), 'and stays visible while the new one fades in over it');
++  mock.timers.tick(2_999);
++  assert.ok(b.has(VISIBLE), 'still there while a late fade may run');
++  mock.timers.tick(1);
++  assert.equal(b.has(VISIBLE), false, 'covered after the fade: hidden');
++
++  // And back again.
++  const before = b.src;
++  assert.equal(await slidesAfter(20_000), 1);
++  assert.notEqual(b.src, before, 'the third photo goes back into the first image');
++  gesture();
++});
++
++test('a slow photo keeps the current one up, and the next slide replaces the slow one', async () => {
++  await openWith(photos());
++  const [a, b] = imagesOf(overlay());
++  b.onload();
++  await slidesAfter(20_000);
++  const slow = a.src;
++  await slidesAfter(20_000);
++  assert.notEqual(a.src, slow, 'the photo that never loaded is replaced in the same image');
++  assert.ok(b.has(FRONT, VISIBLE), 'the last loaded photo is still in front');
++  a.onload();
++  assert.ok(a.has(FRONT, VISIBLE));
++  gesture();
++});
++
++test('a photo that loads after the screensaver closed changes nothing', async () => {
++  await openWith(photos());
++  const [, b] = imagesOf(overlay());
++  gesture();
++  assert.equal(overlay(), undefined);
++  b.onload();
++  assert.equal(b.has(VISIBLE), false);
++});
++
++test('the fade is on unless the server says crossfade: false', async () => {
++  await openWith(photos());
++  assert.equal(overlay().classList.contains('photo-screensaver--no-fade'), false, 'on without a setting');
++  gesture();
++  await openWith(photos({ crossfade: true }));
++  assert.equal(overlay().classList.contains('photo-screensaver--no-fade'), false);
++  gesture();
++  await openWith(photos({ crossfade: false }));
++  assert.equal(overlay().classList.contains('photo-screensaver--no-fade'), true, 'off: switches at once');
++  gesture();
++});
++
++test('the stylesheet stacks the two images under the texts and drops the fade only on request', () => {
++  const css = readFileSync(new URL('../public/styles/screensaver.css', import.meta.url), 'utf8');
++  assert.match(css, /\.photo-screensaver img \{\s*position: absolute;\s*inset: 0;\s*background: #000;\s*\}/);
++  assert.match(css, /\.photo-screensaver img\.photo-screensaver__front \{ z-index: 1; \}/);
++  assert.match(css, /\.photo-screensaver p \{ z-index: 2; \}/);
++  assert.match(css, /prefers-reduced-motion: no-preference\) \{\s*\.photo-screensaver\.photo-screensaver--no-fade img \{ transition: filter 2s ease; \}/);
++  // Inside upstream's layer (since 2.98): an unlayered rule would win over
++  // every layered one, whatever its specificity.
++  const layer = css.indexOf('@layer legacy {');
++  if (layer !== -1) {
++    const fork = css.indexOf('/* CROSSFADE (fork');
++    assert.ok(fork > layer && fork < css.lastIndexOf('} /* @layer legacy */'), 'the fork rules sit inside the layer');
++  }
++});
+diff --git a/test/test-screensaver-refill.js b/test/test-screensaver-refill.js
+index 1da4a40..682653a 100644
+--- a/test/test-screensaver-refill.js
++++ b/test/test-screensaver-refill.js
+@@ -16,13 +16,19 @@ const IDLE_MS = 300_000;
+ const listeners = {};
+ const requests = [];
+ 
++// The photo asked for last, whichever image it went into.
++let lastSrc = '';
++
+ function makeElement(tag) {
++  let src = '';
+   return {
+     tag,
+     className: '',
+     dataset: {},
+     children: [],
+     classList: { add() {}, remove() {} },
++    get src() { return src; },
++    set src(value) { src = value; lastSrc = value; },
+     setAttribute() {},
+     append(...nodes) { this.children.push(...nodes); },
+     remove() {},
+@@ -39,7 +45,7 @@ const body = {
+ 
+ const flush = () => new Promise((resolve) => setImmediate(resolve));
+ const overlay = () => body.children.find((node) => node.className === 'photo-screensaver');
+-const shownId = () => decodeURIComponent(overlay().children.find((node) => node.tag === 'img').src.split('/').pop());
++const shownId = () => decodeURIComponent(lastSrc.split('/').pop());
+ const set = (...ids) => ({ data: { enabled: true, photos: ids.map((id) => ({ id })) } });
+ const gesture = () => {
+   for (const handler of listeners.pointerdown) handler({ preventDefault() {}, stopImmediatePropagation() {} });
+-- 
+2.53.0
+

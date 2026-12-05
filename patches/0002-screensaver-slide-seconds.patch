@@ -1,0 +1,328 @@
+From ee2413667db03b4dae77064fe754b5b577e8c862 Mon Sep 17 00:00:00 2001
+From: limekiln <24456286+limekiln@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:46:32 +0100
+Subject: [PATCH 2/3] feat(screensaver): slide interval from
+ SCREENSAVER_SLIDE_SECONDS (default 30)
+
+The server sends slideSeconds (5-3600, invalid values fall back to 30
+and are logged once) with the photo list; the component uses it and
+keeps upstream's 20 s for an answer without it.
+---
+ public/components/photo-screensaver.js |   8 +-
+ server/routes/screensaver.js           |  28 +++++-
+ test/test-screensaver-display-route.js | 101 +++++++++++++++++++++
+ test/test-screensaver-display.js       | 117 +++++++++++++++++++++++++
+ 4 files changed, 252 insertions(+), 2 deletions(-)
+ create mode 100644 test/test-screensaver-display-route.js
+ create mode 100644 test/test-screensaver-display.js
+
+diff --git a/public/components/photo-screensaver.js b/public/components/photo-screensaver.js
+index 2f93b39..77d8c00 100644
+--- a/public/components/photo-screensaver.js
++++ b/public/components/photo-screensaver.js
+@@ -21,6 +21,12 @@ function idleMs() {
+   return Math.max(30, Number.parseInt(document.documentElement.dataset.screensaverIdle || '300', 10) || 300) * 1000;
+ }
+ const SLIDE_MS = 20_000;
++// Fork: the server sends how long a photo stays (SCREENSAVER_SLIDE_SECONDS,
++// default 30). An answer without it keeps upstream's 20 seconds.
++function slideMs(data) {
++  const seconds = Number(data?.slideSeconds);
++  return Number.isInteger(seconds) && seconds >= 5 && seconds <= 3600 ? seconds * 1000 : SLIDE_MS;
++}
+ 
+ let idleTimer;
+ let slideTimer;
+@@ -207,7 +213,7 @@ async function start() {
+       if (clock) clock.dataset.position = String((index + 2) % 4);
+     };
+     show();
+-    slideTimer = setInterval(show, SLIDE_MS);
++    slideTimer = setInterval(show, slideMs(payload.data));
+     return true;
+   } catch {
+     // Screensaver is optional; try again after one more idle period, without
+diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
+index d811bcf..dbc3676 100644
+--- a/server/routes/screensaver.js
++++ b/server/routes/screensaver.js
+@@ -25,6 +25,31 @@ function config() {
+   };
+ }
+ 
++// Fork: how the screensaver shows its photos, per installation through the
++// environment. Read on every request, so a changed value needs only a
++// container restart. An invalid value falls back to the default and is
++// logged once.
++const SLIDE_SECONDS_DEFAULT = 30;
++const warned = new Set();
++function warnOnce(message) {
++  if (warned.has(message)) return;
++  warned.add(message);
++  log.warn(message);
++}
++
++function slideSeconds() {
++  const raw = String(process.env.SCREENSAVER_SLIDE_SECONDS ?? '').trim();
++  if (!raw) return SLIDE_SECONDS_DEFAULT;
++  const seconds = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
++  if (seconds >= 5 && seconds <= 3600) return seconds;
++  warnOnce(`SCREENSAVER_SLIDE_SECONDS="${raw}" is not a whole number from 5 to 3600; using ${SLIDE_SECONDS_DEFAULT}.`);
++  return SLIDE_SECONDS_DEFAULT;
++}
++
++function displaySettings() {
++  return { slideSeconds: slideSeconds() };
++}
++
+ function cfgSet(key, value) {
+   db.get().prepare(`INSERT INTO sync_config (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+@@ -158,7 +183,7 @@ router.get('/photos', validateRequest(), async (_req, res) => {
+         city: asset.exifInfo?.city || null,
+         country: asset.exifInfo?.country || null,
+       }));
+-    res.json({ data: { enabled: true, photos } });
++    res.json({ data: { enabled: true, photos, ...displaySettings() } });
+   } catch (error) {
+     log.warn('Could not load Immich screensaver photos:', error.message);
+     res.status(502).json({ error: 'Immich is unavailable.', code: 502 });
+@@ -200,4 +225,5 @@ export function isScreensaverEnabled() {
+ }
+ 
+ export const __test = { config, immichUrl };
++export const __fork = { displaySettings };
+ export default router;
+diff --git a/test/test-screensaver-display-route.js b/test/test-screensaver-display-route.js
+new file mode 100644
+index 0000000..d2c7d69
+--- /dev/null
++++ b/test/test-screensaver-display-route.js
+@@ -0,0 +1,101 @@
++/**
++ * Test: screensaver display settings on the server (fork)
++ * Purpose: SCREENSAVER_SLIDE_SECONDS reaches the browser with the photo list,
++ *          an invalid value falls back to the default instead of breaking the
++ *          screensaver, and the answer of an unconfigured server stays as it
++ *          was. Immich is a stub - no request leaves this machine.
++ * Run: node --test test/test-screensaver-display-route.js
++ */
++
++process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-secret';
++process.env.DB_PATH = ':memory:';
++
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import express from 'express';
++
++const { __fork, default: screensaverRouter } = await import('../server/routes/screensaver.js');
++
++const app = express();
++app.use((req, _res, next) => {
++  req.authUserId = 1;
++  req.authRole = 'member';
++  next();
++});
++app.use('/api/v1/screensaver', screensaverRouter);
++const server = app.listen(0, '127.0.0.1');
++const baseUrl = await new Promise((r) => server.on('listening', () => r(`http://127.0.0.1:${server.address().port}`)));
++test.after(() => server.close());
++
++const ENV_KEYS = ['IMMICH_URL', 'IMMICH_API_KEY', 'IMMICH_SCREENSAVER_ALBUM_ID', 'SCREENSAVER_SLIDE_SECONDS'];
++
++/** Runs `fn` with exactly these environment values and a stub Immich. */
++async function withEnv(values, fn) {
++  const previous = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
++  const realFetch = globalThis.fetch;
++  const immichCalls = [];
++  for (const key of ENV_KEYS) delete process.env[key];
++  Object.assign(process.env, values);
++  globalThis.fetch = (url, options) => {
++    if (String(url).startsWith(baseUrl)) return realFetch(url, options);
++    immichCalls.push(String(url));
++    return Promise.resolve(new Response(JSON.stringify([
++      { id: '11111111-1111-4111-8111-111111111111', localDateTime: '2026-01-01T10:00:00', exifInfo: {} },
++    ]), { status: 200, headers: { 'content-type': 'application/json' } }));
++  };
++  try {
++    return await fn(immichCalls);
++  } finally {
++    globalThis.fetch = realFetch;
++    for (const [key, value] of Object.entries(previous)) {
++      if (value === undefined) delete process.env[key]; else process.env[key] = value;
++    }
++  }
++}
++
++const IMMICH = { IMMICH_URL: 'https://photos.example', IMMICH_API_KEY: 'key' };
++
++async function photos() {
++  const res = await fetch(`${baseUrl}/api/v1/screensaver/photos`);
++  return { status: res.status, body: await res.json() };
++}
++
++test('the photo list carries the slide interval, 30 s by default', async () => {
++  await withEnv(IMMICH, async (immichCalls) => {
++    const r = await photos();
++    assert.equal(r.status, 200);
++    assert.equal(immichCalls.length, 1, 'the stub Immich answered');
++    assert.equal(r.body.data.enabled, true);
++    assert.equal(r.body.data.photos.length, 1);
++    assert.equal(r.body.data.slideSeconds, 30);
++  });
++});
++
++test('SCREENSAVER_SLIDE_SECONDS sets the interval', async () => {
++  await withEnv({ ...IMMICH, SCREENSAVER_SLIDE_SECONDS: '45' }, async () => {
++    assert.equal((await photos()).body.data.slideSeconds, 45);
++  });
++  await withEnv({ ...IMMICH, SCREENSAVER_SLIDE_SECONDS: ' 5 ' }, async () => {
++    assert.equal((await photos()).body.data.slideSeconds, 5, 'surrounding spaces are fine; 5 is the floor');
++  });
++  await withEnv({ SCREENSAVER_SLIDE_SECONDS: '3600' }, () => {
++    assert.equal(__fork.displaySettings().slideSeconds, 3600, 'one hour is the ceiling');
++  });
++});
++
++test('an invalid interval falls back to 30 s', async () => {
++  for (const value of ['4', '3601', '0', '-10', '12.5', '20s', 'abc', '1e3']) {
++    await withEnv({ SCREENSAVER_SLIDE_SECONDS: value }, () => {
++      assert.equal(__fork.displaySettings().slideSeconds, 30, `"${value}" -> 30`);
++    });
++  }
++});
++
++test('an unconfigured server answers exactly as upstream', async () => {
++  await withEnv({ SCREENSAVER_SLIDE_SECONDS: '45' }, async (immichCalls) => {
++    const r = await photos();
++    assert.equal(r.status, 200);
++    assert.deepEqual(r.body.data, { enabled: false, photos: [] });
++    assert.equal(immichCalls.length, 0);
++  });
++});
+diff --git a/test/test-screensaver-display.js b/test/test-screensaver-display.js
+new file mode 100644
+index 0000000..829ec1c
+--- /dev/null
++++ b/test/test-screensaver-display.js
+@@ -0,0 +1,117 @@
++/**
++ * Test: screensaver display settings in the browser (fork)
++ * Purpose: The component takes the slide interval from the /screensaver/photos
++ *          answer (SCREENSAVER_SLIDE_SECONDS on the server) and keeps
++ *          upstream's 20 seconds when the answer has none or an unusable one.
++ * Run: node --loader ./test/test-browser-loader.mjs --test test/test-screensaver-display.js
++ */
++
++import test, { mock } from 'node:test';
++import assert from 'node:assert/strict';
++
++const IDLE_MS = 300_000;
++const listeners = {};
++const requests = [];
++let srcSets = 0;
++
++function makeElement(tag) {
++  const classes = new Set();
++  let src = '';
++  return {
++    tag,
++    className: '',
++    dataset: {},
++    children: [],
++    classes,
++    classList: {
++      add: (...names) => names.forEach((name) => classes.add(name)),
++      remove: (...names) => names.forEach((name) => classes.delete(name)),
++      contains: (name) => classes.has(name),
++    },
++    get src() { return src; },
++    set src(value) { src = value; srcSets += 1; },
++    setAttribute() {},
++    append(...nodes) { this.children.push(...nodes); },
++    remove() {},
++  };
++}
++
++const body = {
++  children: [],
++  append(node) {
++    this.children.push(node);
++    node.remove = () => { this.children = this.children.filter((child) => child !== node); };
++  },
++};
++
++const flush = () => new Promise((resolve) => setImmediate(resolve));
++const overlay = () => body.children.find((node) => node.className.split(' ').includes('photo-screensaver'));
++const gesture = () => {
++  for (const handler of listeners.pointerdown) handler({ preventDefault() {}, stopImmediatePropagation() {} });
++};
++const photos = (extra = {}) => ({
++  data: { enabled: true, photos: Array.from({ length: 10 }, (_, i) => ({ id: `p${i}` })), ...extra },
++});
++
++mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
++globalThis.window = {
++  addEventListener: (name, handler) => { (listeners[name] ||= []).push(handler); },
++  yuvomi: { showToast() {} },
++};
++globalThis.document = {
++  documentElement: { dataset: {}, hasAttribute: () => false, getAttribute: () => null, setAttribute() {} },
++  body,
++  hidden: false,
++  createElement: makeElement,
++  addEventListener() {},
++  querySelectorAll: () => [],
++};
++globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
++globalThis.MutationObserver = class { observe() {} };
++globalThis.__apiStub = {
++  get: (path) => new Promise((resolve, reject) => { requests.push({ path, resolve, reject }); }),
++};
++
++const component = await import('../public/components/photo-screensaver.js');
++component.armScreensaver();
++
++async function openWith(payload) {
++  gesture();
++  requests.length = 0;
++  mock.timers.tick(IDLE_MS);
++  assert.equal(requests.length, 1, 'the idle start asks for photos');
++  requests[0].resolve(payload);
++  await flush();
++  assert.ok(overlay(), 'the screensaver is showing');
++}
++
++/** How many photos were asked for after `ms` more milliseconds. */
++async function slidesAfter(ms) {
++  const before = srcSets;
++  mock.timers.tick(ms);
++  await flush();
++  return srcSets - before;
++}
++
++test('the slide interval comes from the server', async () => {
++  await openWith(photos({ slideSeconds: 45 }));
++  assert.equal(await slidesAfter(44_999), 0, 'nothing before 45 s');
++  assert.equal(await slidesAfter(1), 1, 'the next photo at 45 s');
++  assert.equal(await slidesAfter(45_000), 1, 'and every 45 s after that');
++  gesture();
++});
++
++test('an answer without an interval keeps upstream\'s 20 seconds', async () => {
++  await openWith(photos());
++  assert.equal(await slidesAfter(19_999), 0);
++  assert.equal(await slidesAfter(1), 1);
++  gesture();
++});
++
++test('an unusable interval keeps 20 seconds as well', async () => {
++  for (const slideSeconds of [0, 4, 3601, 2.5, null, 'abc']) {
++    await openWith(photos({ slideSeconds }));
++    assert.equal(await slidesAfter(20_000), 1, `slideSeconds ${JSON.stringify(slideSeconds)} -> 20 s`);
++    gesture();
++  }
++});
+-- 
+2.53.0
+

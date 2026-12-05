@@ -107,15 +107,31 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24.x
+          cache: npm
+          cache-dependency-path: src/package-lock.json
+
+      - name: Install dependencies
+        if: steps.check.outputs.skip != 'true'
+        working-directory: src
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: npm ci --no-audit --no-fund
 
       - name: Run the screensaver tests
         if: steps.check.outputs.skip != 'true'
         working-directory: src
         run: |
+          # Browser side: the fork's own tests and upstream's, which the
+          # patches must not break.
           node --loader ./test/test-browser-loader.mjs --test \
             test/test-screensaver-refill.js \
+            test/test-screensaver-display.js \
             test/test-screensaver-idle.js \
             test/test-screensaver-device.js
+          # Server side: the settings in the photo list, and upstream's route test.
+          node --test \
+            test/test-screensaver-display-route.js \
+            test/test-screensaver.js
 
       - name: Set up Docker Buildx
         if: steps.check.outputs.skip != 'true'
@@ -133,7 +149,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.pick.outputs.version }}
             org.opencontainers.image.revision=${{ steps.src.outputs.sha }}
-            org.opencontainers.image.description=yuvomi ${{ steps.pick.outputs.version }} with the screensaver next-random-set patch (ulsklyc/yuvomi discussion 2984)
+            org.opencontainers.image.description=yuvomi ${{ steps.pick.outputs.version }} with screensaver patches: next random set, slide interval, crossfade
           build-args: |
             APP_BUILD_REVISION=${{ steps.src.outputs.sha }}
           provenance: false
