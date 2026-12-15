@@ -133,6 +133,20 @@ jobs:
             test/test-screensaver-display-route.js \
             test/test-screensaver.js
 
+      - name: Run the CalDAV cross-account tests
+        if: steps.check.outputs.skip != 'true'
+        working-directory: src
+        env:
+          TZ: Europe/Berlin
+        run: |
+          # Patch 0005: the fork's own test (switch on, the default).
+          node --test test/test-fork-caldav-cross-account.js
+          # Upstream's multi-account and move suites with the switch off:
+          # patch 0005 must leave upstream's behaviour intact when disabled.
+          CALDAV_MOVE_ACROSS_ACCOUNTS=false node --test \
+            test/test-caldav-event-account.js \
+            test/test-caldav-outbound.js
+
       - name: Set up Docker Buildx
         if: steps.check.outputs.skip != 'true'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -149,7 +163,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.pick.outputs.version }}
             org.opencontainers.image.revision=${{ steps.src.outputs.sha }}
-            org.opencontainers.image.description=yuvomi ${{ steps.pick.outputs.version }} with screensaver patches: next random set, slide interval, crossfade
+            org.opencontainers.image.description=yuvomi ${{ steps.pick.outputs.version }} with patches: screensaver (next random set, slide interval, crossfade), CalDAV moves across accounts
           build-args: |
             APP_BUILD_REVISION=${{ steps.src.outputs.sha }}
           provenance: false

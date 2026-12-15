@@ -1,0 +1,821 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: limekiln <24456286+limekiln@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:11:35 +0100
+Subject: [PATCH 5/5] feat(caldav): move a synced event to a calendar of
+ another account (CALDAV_MOVE_ACROSS_ACCOUNTS, default on)
+
+The route accepted a new calendar for a synced event only inside its own
+CalDAV account. With the switch on, a calendar of another account is
+accepted too, and the next pass (immediate attempt or sync run) creates
+the object in the destination through the destination account, deletes
+it in the source through the source account and hands the row over.
+The copy is the source object with Yuvomi's fields patched in, so UID,
+attendees, alarms and categories survive.
+---
+ server/routes/calendar/helpers.js       |   6 +-
+ server/services/caldav-cross-account.js | 278 ++++++++++++++++++
+ server/services/caldav-outbound.js      |  19 +-
+ server/services/caldav-sync/run.js      |  16 +
+ test/test-fork-caldav-cross-account.js  | 376 ++++++++++++++++++++++++
+ 5 files changed, 692 insertions(+), 3 deletions(-)
+ create mode 100644 server/services/caldav-cross-account.js
+ create mode 100644 test/test-fork-caldav-cross-account.js
+
+diff --git a/server/routes/calendar/helpers.js b/server/routes/calendar/helpers.js
+index dc480fb..09e7778 100644
+--- a/server/routes/calendar/helpers.js
++++ b/server/routes/calendar/helpers.js
+@@ -22,6 +22,7 @@ import {
+   parseOverrideFields, recurrenceIdFor, seriesIdFor,
+ } from '../../services/calendar-occurrence-overrides.js';
+ import { personAvatarUrlSql } from '../../services/person-avatar.js';
++import { mayTargetOtherAccount } from '../../services/caldav-cross-account.js';
+ import { seriesReadingZone } from '../../services/calendar-events.js';
+ import { ownEventReminderMarks } from '../../services/reminder-flags.js';
+ 
+@@ -180,7 +181,10 @@ export function caldavTargetOffered(database, target, event = null) {
+       && event.target_caldav_calendar_url === target.calendarUrl) {
+     return ok;
+   }
+-  if (event?.external_source === 'caldav' && event.caldav_account_id !== target.accountId) {
++  // Fork: with CALDAV_MOVE_ACROSS_ACCOUNTS a synced event may move to a calendar
++  // of another account (services/caldav-cross-account.js carries it out).
++  if (event?.external_source === 'caldav' && event.caldav_account_id !== target.accountId
++      && !mayTargetOtherAccount(event)) {
+     return { value: null, error: 'target_caldav_account_id: a synced event can only move to a calendar of its own account.' };
+   }
+   const offered = database.prepare(`
+diff --git a/server/services/caldav-cross-account.js b/server/services/caldav-cross-account.js
+new file mode 100644
+index 0000000..a3afb4a
+--- /dev/null
++++ b/server/services/caldav-cross-account.js
+@@ -0,0 +1,278 @@
++// --------------------------------------------------------
++// Fork: move a synced CalDAV event to a calendar of ANOTHER CalDAV account.
++//
++// Upstream only moves an event between the calendars of its own account
++// (`caldavTargetOffered` refuses everything else). Here the move goes across
++// accounts, built the same way as the move inside an account
++// (`processPendingUpdates` in caldav-outbound.js): create the object in the
++// destination, then delete it in the source, then point the row at the new
++// object - now through the destination account's own client and server.
++//
++// The object keeps its UID and everything Yuvomi does not know (attendees,
++// alarms, categories): the copy is the source object with Yuvomi's fields
++// patched in, exactly what the same-account move sends.
++//
++// Switch: CALDAV_MOVE_ACROSS_ACCOUNTS (default on); false/0/no/off restores
++// upstream's behaviour (the route refuses such a target again).
++// --------------------------------------------------------
++
++import { createLogger } from '../logger.js';
++import * as outbound from './calendar-outbound/index.js';
++import { findObjectWithUid } from '../utils/own-uid.js';
++import { icsSnapshot } from './outbound-echo.js';
++import { upsertExternalCalendar } from './external-calendars.js';
++import { calendarDisplayName } from '../utils/calendar-meta.js';
++import { withAccountOrigin, isAccountWideRefusal, collectionUrlOf } from '../utils/caldav-client.js';
++
++/** @typedef {ReturnType<typeof import('../db.js').get>} Connection */
++
++const log = createLogger('CalDAV');
++
++const SWITCH = 'CALDAV_MOVE_ACROSS_ACCOUNTS';
++let reportedInvalid = null;
++
++/** Is the cross-account move switched on? Read on every call, default on. */
++export function crossAccountMovesEnabled() {
++  const raw = process.env[SWITCH];
++  if (raw === undefined || raw.trim() === '') return true;
++  const value = raw.trim().toLowerCase();
++  if (['true', '1', 'yes', 'on'].includes(value)) return true;
++  if (['false', '0', 'no', 'off'].includes(value)) return false;
++  if (reportedInvalid !== raw) {
++    reportedInvalid = raw;
++    log.warn(`${SWITCH}="${raw}" is not a boolean (true/false); using the default (on).`);
++  }
++  return true;
++}
++
++/**
++ * May this synced event get a calendar of another account as its target?
++ * Only a row that belongs to an account: a row without one is never sent.
++ */
++export function mayTargetOtherAccount(event) {
++  return crossAccountMovesEnabled() && event?.external_source === 'caldav' && event.caldav_account_id != null;
++}
++
++/**
++ * The account this pending move goes to, if it is NOT the account the run
++ * works for; otherwise null (the same-account move handles it).
++ * @param {object} row       the freshly reloaded event row
++ * @param {number|null} accountId  the account of the running pass
++ */
++export function crossAccountTarget(row, accountId) {
++  if (!crossAccountMovesEnabled() || accountId == null) return null;
++  if (row?.external_source !== 'caldav' || !row.outbound_move_to) return null;
++  const to = row.target_caldav_account_id;
++  if (to == null || to === accountId) return null;
++  // The move must be the one the target names; anything else is not ours.
++  if (!outbound.sameCalendarUrl(row.outbound_move_to, row.target_caldav_calendar_url)) return null;
++  return to;
++}
++
++/**
++ * Opens other accounts for one pass: a client limited to that account's own
++ * server (`withAccountOrigin`), its calendar list and its own refusal stop.
++ * Each account is opened once per pass.
++ *
++ * Returns `{ status: 'missing' }` when the account no longer exists,
++ * `{ status: 'unavailable' }` when its server could not be reached or listed
++ * no calendar (an empty list is an incomplete answer, as everywhere here).
++ *
++ * @param {{ findAccount: (id: number) => object|null|undefined,
++ *           makeClient: (account: object) => any,
++ *           urlsOf: (account: object) => string[] }} deps
++ */
++export function accountOpener({ findAccount, makeClient, urlsOf }) {
++  const opened = new Map();
++  return async (accountId) => {
++    if (opened.has(accountId)) return opened.get(accountId);
++    const account = findAccount(accountId);
++    let result;
++    if (!account) {
++      result = { status: 'missing' };
++    } else {
++      try {
++        const client = withAccountOrigin(await makeClient(account), urlsOf(account));
++        const calendars = await client.fetchCalendars();
++        result = calendars?.length
++          ? { status: 'ok', account, client, calendars, stop: outbound.createRefusalStop() }
++          : { status: 'unavailable', reason: 'the server listed no calendar' };
++      } catch (err) {
++        result = { status: 'unavailable', reason: err?.message || String(err) };
++      }
++    }
++    opened.set(accountId, result);
++    return result;
++  };
++}
++
++/** Same as caldav-outbound.js: the object name of the source, or `<uid>.ics`. */
++function filenameFromUrl(url, uid) {
++  const last = String(url).split('/').filter(Boolean).pop();
++  return last && last.includes('.') ? last : `${uid}.ics`;
++}
++
++/** Same question as `deletedByUser` in caldav-outbound.js, for the source account. */
++function deletedByUser(conn, uid, sourceObjectUrl, sourceCalendarUrl, accountId) {
++  return !!conn.prepare(`
++    SELECT 1 FROM calendar_pending_deletions
++    WHERE source = 'caldav' AND event_external_id = ? AND caldav_account_id = ?
++      AND (object_url = ? OR (object_url IS NULL AND calendar_external_id = ?))
++  `).get(uid, accountId, sourceObjectUrl, sourceCalendarUrl);
++}
++
++/**
++ * Points the row at the copy in the destination and hands it to the
++ * destination account - one synchronous step, nothing awaited in between.
++ * Name and colour come from the destination account's selection, like the
++ * inbound writes them.
++ * @param {Connection} conn
++ */
++function handOver(conn, eventId, { calendarUrl, destCal, objectUrl, toAccountId }) {
++  const selected = conn.prepare(
++    'SELECT calendar_name, calendar_color FROM caldav_calendar_selection WHERE account_id = ? AND calendar_url = ?'
++  ).get(toAccountId, calendarUrl);
++  const known = selected ? null : conn.prepare(
++    "SELECT name, color FROM external_calendars WHERE source = 'caldav' AND external_id = ?"
++  ).get(calendarUrl);
++  const calRefId = upsertExternalCalendar(
++    conn, 'caldav', calendarUrl,
++    selected?.calendar_name || known?.name || calendarDisplayName(destCal.displayName, calendarUrl),
++    selected ? selected.calendar_color : (known?.color ?? null),
++  );
++  conn.prepare(`
++    UPDATE calendar_events SET calendar_ref_id = ?, external_object_url = ?, caldav_account_id = ?
++    WHERE id = ?
++  `).run(calRefId, objectUrl, toAccountId, eventId);
++}
++
++/**
++ * Carries out one pending cross-account move.
++ *
++ * @param {Connection} conn
++ * @param {object} p
++ * @param {object} p.client       client of the SOURCE account (the running pass)
++ * @param {object} p.event        the row as selected for this pass
++ * @param {object} p.fresh        the row reloaded right before
++ * @param {object} p.known        the source object ({ url, etag, data, calendarUrl })
++ * @param {string} p.url          address of the source object
++ * @param {string} p.patched      the source object with Yuvomi's fields patched in
++ * @param {number} p.accountId    the source account
++ * @param {number} p.toAccountId  the destination account
++ * @param {Function} p.openAccount  from `accountOpener`
++ * @param {object} p.stop         refusal stop of the source pass
++ * @param {string|null} p.zone    household time zone
++ * @returns {Promise<'moved'|'gone'|'wait'|'dropped'>}
++ *   moved: done, the row belongs to the destination account now;
++ *   gone: the row was deleted during the move (handled here);
++ *   wait: the move stays pending for a later pass;
++ *   dropped: the move was given up, the event stays where it is (a pending
++ *            edit still goes out in the source calendar).
++ */
++export async function moveAcrossAccounts(conn, {
++  client, event, fresh, known, url, patched, accountId, toAccountId, openAccount, stop, zone,
++}) {
++  const moveTo = fresh.outbound_move_to;
++  const uid = event.external_calendar_id;
++  const dropMove = (/** @type {number} */ id) => outbound.clearOutboundMove(conn, id, moveTo);
++
++  const dest = await openAccount(toAccountId);
++  if (dest.status === 'missing') {
++    log.warn(`Destination account ${toAccountId} of event ${event.id} no longer exists, keeping the event where it is.`);
++    dropMove(event.id);
++    return 'dropped';
++  }
++  if (dest.status !== 'ok') {
++    log.warn(`Destination account ${toAccountId} of event ${event.id} is not reachable (${dest.reason}), its move waits.`);
++    return 'wait';
++  }
++
++  const destCal = dest.calendars.find((cal) => outbound.sameCalendarUrl(cal.url, moveTo));
++  if (!destCal) {
++    log.warn(`Destination calendar ${moveTo} is not on the server of account ${toAccountId}, keeping event ${event.id} where it is.`);
++    dropMove(event.id);
++    return 'dropped';
++  }
++  const collectionUrl = String(destCal.url).replace(/\/?$/, '/');
++  if (dest.stop.blocks(collectionUrl)) return 'wait';
++  const dav = (onWait) => ({ failureAction: outbound.davFailureAction, onWait });
++
++  // 1. Create in the destination, through the destination account.
++  const filename = filenameFromUrl(url, uid);
++  const objectUrl = new URL(filename, collectionUrl).href;
++  try {
++    try {
++      await dest.client.createCalendarObject({
++        calendar: { ...destCal, url: collectionUrl }, filename, iCalString: patched,
++      });
++    } catch (err) {
++      // 412: the name is taken in the destination. Our own copy from an
++      // earlier attempt (same UID) is updated; anything else stays an error.
++      if (err?.status !== 412) throw err;
++      const copy = await findObjectWithUid(dest.client, collectionUrl, objectUrl, uid);
++      if (!copy) throw err;
++      await dest.client.updateCalendarObject({ calendarObject: { url: objectUrl, etag: copy.etag, data: patched } });
++    }
++  } catch (err) {
++    if (outbound.classifyOutboundError(err) !== 'settled') {
++      outbound.handleUpdateError(conn, err, event, 'move', 'CalDAV', dropMove,
++        dav((refusal) => dest.stop.trip(refusal, collectionUrl)));
++      return 'wait';
++    }
++    log.warn(`Destination calendar ${moveTo} no longer accepts event ${event.id} (${err.message}), keeping it where it is.`);
++    dropMove(event.id);
++    return 'dropped';
++  }
++
++  // 2. Delete in the source, through the source account. Only after the copy
++  //    exists: a failed delete leaves the event twice (repairable), the other
++  //    order could lose it.
++  let sourceRefusal = null;
++  try {
++    await client.deleteCalendarObject({ calendarObject: { url, etag: known.etag } });
++  } catch (err) {
++    if (outbound.classifyOutboundError(err) !== 'settled') sourceRefusal = err;
++  }
++  if (sourceRefusal && isAccountWideRefusal(sourceRefusal)) stop.trip(sourceRefusal, collectionUrlOf(url));
++
++  const stillThere = !!outbound.reloadEvent(conn, event.id);
++  const userDeletedIt = !stillThere
++    && deletedByUser(conn, uid, event.external_object_url || url, known.calendarUrl, accountId);
++
++  if (sourceRefusal && !userDeletedIt) {
++    // The source keeps the object: its deletion is queued for the SOURCE
++    // account and retried there; the source's inbound hides that object.
++    const queued = outbound.queueRefusedDeletion(conn, {
++      source: 'caldav', calendarExternalId: known.calendarUrl,
++      eventExternalId: uid, objectUrl: known.url, accountId,
++      etag: outbound.outboundErrorStatus(sourceRefusal) === 412 ? null : (known.etag ?? null),
++    }, sourceRefusal);
++    if (queued) {
++      log.warn(`Event ${event.id} was copied to ${moveTo} (account ${toAccountId}) but could not be removed from its old calendar (${sourceRefusal.message}); the removal is tried again.`);
++    } else if (stillThere) {
++      log.warn(`Event ${event.id} was copied to ${moveTo} (account ${toAccountId}) but could not be removed from its old calendar (${sourceRefusal.message}), and another account already has a pending deletion for that entry; the move stays pending.`);
++      outbound.handleUpdateError(conn, sourceRefusal, event, 'move', 'CalDAV', dropMove,
++        dav((refusal) => stop.trip(refusal, collectionUrlOf(url))));
++      return 'wait';
++    }
++  }
++
++  if (!stillThere) {
++    if (userDeletedIt) {
++      outbound.queueDeletion(conn, {
++        source: 'caldav', calendarExternalId: moveTo, eventExternalId: uid, objectUrl, accountId: toAccountId,
++      });
++      log.warn(`Event ${event.id} was deleted during its move, queued the deletion of its copy in ${moveTo} (account ${toAccountId}).`);
++    }
++    return 'gone';
++  }
++
++  // 3. Hand the row to the destination account.
++  handOver(conn, event.id, { calendarUrl: moveTo, destCal, objectUrl, toAccountId });
++  outbound.dropDeletionsIn(conn, {
++    source: 'caldav', calendarExternalId: moveTo, eventExternalId: uid, accountId: toAccountId,
++  });
++  outbound.settleOutbound(conn, fresh, moveTo, fresh, { snapshot: icsSnapshot(fresh, patched, uid, zone) });
++  log.info(`Event ${event.id} moved from account ${accountId} to ${moveTo} (account ${toAccountId}).`);
++  return 'moved';
++}
+diff --git a/server/services/caldav-outbound.js b/server/services/caldav-outbound.js
+index fe98e00..0754793 100644
+--- a/server/services/caldav-outbound.js
++++ b/server/services/caldav-outbound.js
+@@ -31,6 +31,7 @@ import { icsSnapshot } from './outbound-echo.js';
+ import { findObjectWithUid } from '../utils/own-uid.js';
+ import { upsertExternalCalendar } from './external-calendars.js';
+ import { isOriginRefusal, isAccountWideRefusal, sameObjectAddress, collectionUrlOf } from '../utils/caldav-client.js';
++import { crossAccountTarget, moveAcrossAccounts } from './caldav-cross-account.js';
+ 
+ /** @typedef {ReturnType<typeof import('../db.js').get>} Connection */
+ 
+@@ -317,6 +318,7 @@ export async function fetchObjectsByUrl(client, wanted) {
+  */
+ export async function flushAccount(conn, client, source, {
+   deletions, updates, needsCalendars, accountId = null, isSelected = null, stop = outbound.createRefusalStop(),
++  openAccount = null,
+ }) {
+   const wanted = updates
+     .filter((e) => e.external_object_url)
+@@ -352,7 +354,7 @@ export async function flushAccount(conn, client, source, {
+   // weiter an die Uploads desselben Versuchs (#2565): eine kontoweite Absage
+   // hier hält auch sie zurück.
+   const deleted = deletions.length ? await processPendingDeletions(conn, client, source, objectIndex, null, { accountId, isSelected, stop }) : 0;
+-  const updated = objectIndex.size ? await processPendingUpdates(conn, client, source, objectIndex, calendarsByUrl, { accountId, stop }) : 0;
++  const updated = objectIndex.size ? await processPendingUpdates(conn, client, source, objectIndex, calendarsByUrl, { accountId, stop, openAccount }) : 0;
+   return { deleted, updated };
+ }
+ 
+@@ -556,6 +558,8 @@ export async function processPendingDeletions(conn, client, source, objectIndex,
+  */
+ export async function processPendingUpdates(conn, client, source, objectIndex, calendarsByUrl = null, {
+   accountId = null, fullRun = false, stop = outbound.createRefusalStop(),
++  // Fork: opens another CalDAV account for a cross-account move (caldav-cross-account.js).
++  openAccount = null,
+ } = {}) {
+   const events = outbound.pendingUpdates(conn, source, { accountId });
+   if (events.length === 0) return 0;
+@@ -624,9 +628,20 @@ export async function processPendingUpdates(conn, client, source, objectIndex, c
+     // ── Wechsel des Zielkalenders: anlegen im Ziel, löschen in der Quelle ──────
+     // Aus `fresh`, nicht aus der Liste: während der Termine davor kann der Nutzer
+     // ein anderes Ziel gewählt oder den Umzug zurückgenommen haben (#2944).
+-    const moveTo = fresh.outbound_move_to;
++    let moveTo = fresh.outbound_move_to;
+     // Nach einem await gilt: es fällt nur die Vormerkung, über die entschieden wurde.
+     const dropMove = (/** @type {number} */ id) => outbound.clearOutboundMove(conn, id, moveTo);
++    // ── Fork: move to a calendar of ANOTHER account (caldav-cross-account.js) ──
++    const toAccountId = openAccount ? crossAccountTarget(fresh, accountId) : null;
++    if (toAccountId != null) {
++      const outcome = await moveAcrossAccounts(conn, {
++        client, event, fresh, known, url, patched, accountId, toAccountId, openAccount, stop, zone,
++      });
++      if (outcome === 'moved') done++;
++      if (outcome !== 'dropped') continue;
++      // Given up: a pending edit still goes out below, in the source calendar.
++      moveTo = null;
++    }
+     if (moveTo && moveTo !== known.calendarUrl) {
+       // Kalenderliste unbekannt (Auflistung gescheitert): der Umzug bleibt
+       // vorgemerkt, der Sync-Lauf entscheidet mit einer echten Liste.
+diff --git a/server/services/caldav-sync/run.js b/server/services/caldav-sync/run.js
+index 65377e8..3436f20 100644
+--- a/server/services/caldav-sync/run.js
++++ b/server/services/caldav-sync/run.js
+@@ -30,6 +30,7 @@ import {
+   uploadWaitingEvents,
+ } from './uploads.js';
+ import { getAllAccounts } from './accounts.js';
++import { accountOpener } from '../caldav-cross-account.js';
+ 
+ /** @typedef {ReturnType<typeof import('../../db.js').get>} Connection */
+ 
+@@ -49,6 +50,19 @@ function accountUrls(conn, account) {
+   ];
+ }
+ 
++/**
++ * Fork: opens other accounts for a cross-account move
++ * (services/caldav-cross-account.js), each limited to its own server.
++ * @param {Connection} conn
++ */
++function otherAccounts(conn, makeClient) {
++  return accountOpener({
++    findAccount: (id) => getAllAccounts(conn).find((acc) => acc.id === id),
++    makeClient,
++    urlsOf: (acc) => accountUrls(conn, acc),
++  });
++}
++
+ // --------------------------------------------------------
+ // Sync
+ // --------------------------------------------------------
+@@ -613,6 +627,7 @@ async function syncAccount(account, makeClient, inbound) {
+     reportWaitingDeletions(conn, account);
+     const pushed = await processPendingUpdates(conn, client, 'caldav', acc.objectIndex, calendarsByUrl, {
+       accountId: account.id, fullRun: true, stop,
++      openAccount: otherAccounts(conn, makeClient), // fork: cross-account moves
+     });
+     if (pushed) log.info(`${pushed} local change(s) pushed to the server.`);
+   } catch (err) {
+@@ -985,6 +1000,7 @@ async function runFlushOutbound(conn, { createClient } = {}) {
+       if (deletions.length || updates.length) {
+         const res = await flushAccount(conn, client, 'caldav', {
+           deletions, updates, needsCalendars, accountId: account.id, isSelected, stop,
++          openAccount: otherAccounts(conn, makeClient), // fork: cross-account moves
+         });
+         total.deleted += res.deleted;
+         total.updated += res.updated;
+diff --git a/test/test-fork-caldav-cross-account.js b/test/test-fork-caldav-cross-account.js
+new file mode 100644
+index 0000000..fbee8e3
+--- /dev/null
++++ b/test/test-fork-caldav-cross-account.js
+@@ -0,0 +1,376 @@
++/**
++ * Fork test: a synced CalDAV event moves to a calendar of ANOTHER CalDAV
++ * account (server/services/caldav-cross-account.js).
++ *
++ * Upstream lets an event change its calendar only inside its own account.
++ * With CALDAV_MOVE_ACROSS_ACCOUNTS (default on) the route accepts a calendar
++ * of another account, and the next pass - the immediate attempt after saving
++ * or the sync run - creates the object in the destination through the
++ * destination account, deletes it in the source through the source account,
++ * and hands the row to the destination account.
++ *
++ * Real services, real tsdav client, real HTTP against two fake servers
++ * (test/caldav-fake-server.js), one per account. Which account sent a request
++ * is read from its Authorization header, i.e. from what reached the server.
++ *
++ * Run: node scripts/with-env.mjs TZ=Europe/Berlin node --test test/test-fork-caldav-cross-account.js
++ */
++
++process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-secret';
++process.env.DB_PATH = ':memory:';
++delete process.env.CALDAV_MOVE_ACROSS_ACCOUNTS;
++
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { startFakeDavServer } from './caldav-fake-server.js';
++
++const dbmod = await import('../server/db.js');
++const db = dbmod.get();
++const caldavSync = await import('../server/services/caldav-sync.js');
++const { createCalDAVClient } = await import('../server/utils/caldav-client.js');
++const { createCalendarApp } = await import('./calendar-app.js');
++const { waitForExternalJobs } = await import('../server/utils/restore-state.js');
++
++test.afterEach(() => waitForExternalJobs());
++test.afterEach(() => { delete process.env.CALDAV_MOVE_ACROSS_ACCOUNTS; });
++
++const userId = Number(db.prepare(
++  "INSERT INTO users (username, display_name, password_hash, role) VALUES ('admin','Admin','x','admin')"
++).run().lastInsertRowid);
++
++const servers = { a: await startFakeDavServer(), b: await startFakeDavServer() };
++test.after(() => Promise.all(Object.values(servers).map((s) => s.close())));
++
++const UID = 'move-me@test';
++const FILE = 'move.ics';
++
++// ── Fixtures ────────────────────────────────────────────────────────────────────
++
++/** An event with properties Yuvomi does not model: they must survive the move. */
++function vevent(uid, summary) {
++  return [
++    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Example//EN',
++    'BEGIN:VEVENT', `UID:${uid}`, 'DTSTAMP:20260101T090000Z', `SUMMARY:${summary}`,
++    'DTSTART:20350310T090000Z', 'DTEND:20350310T100000Z',
++    'ATTENDEE;CN=Diana:mailto:diana@example.org', 'CATEGORIES:Familie',
++    'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:Reminder', 'TRIGGER:-PT15M', 'END:VALARM',
++    'END:VEVENT', 'END:VCALENDAR',
++  ].join('\r\n');
++}
++
++function reset() {
++  for (const table of [
++    'calendar_pending_deletions', 'calendar_events', 'external_calendars',
++    'caldav_calendar_selection', 'caldav_accounts',
++  ]) db.prepare(`DELETE FROM ${table}`).run();
++  for (const dav of Object.values(servers)) dav.reset();
++}
++
++/** An account on its own server with one enabled calendar `slug`. */
++function account(dav, user, slug, name) {
++  const accountId = Number(db.prepare(
++    'INSERT INTO caldav_accounts (name, caldav_url, username, password) VALUES (?, ?, ?, ?)'
++  ).run(`Account ${user}`, dav.url, user, 'p').lastInsertRowid);
++  const url = dav.addCollection(slug, { name });
++  // The prune leaves a calendar alone that delivers nothing at all.
++  dav.putObject(url, 'neighbour.ics', vevent(`neighbour-${user}@test`, 'Neighbour'));
++  db.prepare(`
++    INSERT INTO caldav_calendar_selection (account_id, calendar_url, calendar_name, calendar_color, enabled)
++    VALUES (?, ?, ?, '#4A90E2', 1)
++  `).run(accountId, url, name);
++  return { dav, user, accountId, url };
++}
++
++/** Felix (private calendar, server A) and the family account (server B). */
++function twoAccounts() {
++  reset();
++  const a = account(servers.a, 'felix', 'private', 'Privat');
++  const b = account(servers.b, 'family', 'family', 'Familie');
++  a.dav.putObject(a.url, FILE, vevent(UID, 'Hairdresser'));
++  return { a, b };
++}
++
++const row = (id) => db.prepare('SELECT * FROM calendar_events WHERE id = ?').get(id);
++const rowsWithUid = (uid = UID) => db.prepare('SELECT * FROM calendar_events WHERE external_calendar_id = ? ORDER BY id').all(uid);
++const tombstones = () => db.prepare(
++  'SELECT calendar_external_id, object_url, caldav_account_id FROM calendar_pending_deletions ORDER BY id'
++).all();
++const calendarRef = (url) => db.prepare("SELECT id FROM external_calendars WHERE source = 'caldav' AND external_id = ?").get(url)?.id;
++
++/** Imports the event the way a sync leaves it: a row of account A. */
++async function imported() {
++  const accounts = twoAccounts();
++  await caldavSync.sync();
++  const [r] = rowsWithUid();
++  assert.equal(r?.caldav_account_id, accounts.a.accountId, 'fixture: the event was not imported for account A');
++  for (const acc of Object.values(accounts)) acc.dav.requests.length = 0;
++  return { ...accounts, id: r.id };
++}
++
++/** Marks the move the way the route does (target + pending move). */
++function queueMove(id, to) {
++  db.prepare(`
++    UPDATE calendar_events
++    SET target_caldav_account_id = ?, target_caldav_calendar_url = ?, outbound_move_to = ?, outbound_attempts = 0
++    WHERE id = ?
++  `).run(to.accountId, to.url, to.url, id);
++}
++
++function senderOf(request) {
++  const [scheme, value] = String(request.headers.authorization || '').split(' ');
++  if (scheme !== 'Basic') return null;
++  return Buffer.from(value, 'base64').toString('utf8').split(':')[0];
++}
++const describe = (request) => `${request.method} ${request.path} (${senderOf(request)})`;
++const writesAt = (dav) => dav.requests.filter((r) => r.method === 'PUT' || r.method === 'DELETE');
++
++/** Every server only ever sees requests of its own account. */
++function assertRequestsStayWithTheirAccount(accounts) {
++  for (const acc of Object.values(accounts)) {
++    assert.deepEqual(
++      acc.dav.requests.filter((r) => senderOf(r) !== acc.user).map(describe), [],
++      `the server of ${acc.user} received requests of another account`,
++    );
++  }
++}
++
++function assertMoved({ a, b, id }, { summary = 'Hairdresser' } = {}) {
++  const copy = b.dav.getObject(b.url, FILE);
++  assert.ok(copy, `the event is not in the destination: ${b.dav.objectNames(b.url).join(', ')}`);
++  assert.match(copy.data, new RegExp(`UID:${UID}`), 'the copy has another UID');
++  assert.match(copy.data, new RegExp(`SUMMARY:${summary}`));
++  assert.match(copy.data, /ATTENDEE;CN=Diana/, 'the attendee was lost');
++  assert.match(copy.data, /CATEGORIES:Familie/, 'the categories were lost');
++  assert.match(copy.data, /BEGIN:VALARM/, 'the alarm was lost');
++  assert.equal(a.dav.getObject(a.url, FILE), null, 'the event is still in the source');
++
++  const r = row(id);
++  assert.equal(r.caldav_account_id, b.accountId, 'the row still belongs to the source account');
++  assert.equal(r.calendar_ref_id, calendarRef(b.url));
++  assert.equal(r.external_object_url, `${b.url}${FILE}`);
++  assert.equal(r.outbound_move_to, null);
++  assert.equal(r.outbound_dirty, 0);
++  assert.deepEqual(rowsWithUid().map((x) => x.id), [id], 'the move created or lost a row');
++  assertRequestsStayWithTheirAccount({ a, b });
++}
++
++// ── The API ─────────────────────────────────────────────────────────────────────
++
++const app = await createCalendarApp({
++  mount: ['calendar'],
++  auth: (req, _res, next) => { req.authUserId = userId; req.authRole = 'admin'; next(); },
++});
++const http = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
++test.after(() => new Promise((resolve) => { http.closeAllConnections?.(); http.close(resolve); }));
++const api = (method, path, body) => fetch(`http://127.0.0.1:${http.address().port}/api/v1/calendar${path}`, {
++  method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined,
++});
++
++// ── Tests ───────────────────────────────────────────────────────────────────────
++
++test('saving a synced event with a calendar of another account moves it there (immediate attempt)', async () => {
++  const { a, b, id } = await imported();
++
++  const res = await api('PUT', `/${id}`, { target_caldav_account_id: b.accountId, target_caldav_calendar_url: b.url });
++  assert.equal(res.status, 200, `the save was refused: ${await res.text()}`);
++  await waitForExternalJobs();
++
++  assertMoved({ a, b, id });
++  const created = b.dav.seen('PUT').filter((r) => r.body.includes(`UID:${UID}`));
++  assert.equal(created.length, 1);
++  assert.equal(senderOf(created[0]), 'family', 'created through the wrong account');
++  assert.equal(senderOf(a.dav.seen('DELETE')[0]), 'felix', 'deleted through the wrong account');
++
++  // The next run neither brings it back to A nor duplicates it.
++  await caldavSync.sync();
++  assertMoved({ a, b, id });
++  assert.deepEqual(writesAt(a.dav).filter((r) => r.method === 'PUT').map(describe), []);
++});
++
++test('edit and move in one save: the copy carries the edit', async () => {
++  const { a, b, id } = await imported();
++
++  const res = await api('PUT', `/${id}`, {
++    title: 'Hairdresser (moved)', target_caldav_account_id: b.accountId, target_caldav_calendar_url: b.url,
++  });
++  assert.equal(res.status, 200);
++  await waitForExternalJobs();
++
++  assertMoved({ a, b, id }, { summary: 'Hairdresser \\(moved\\)' });
++  assert.equal(row(id).title, 'Hairdresser (moved)');
++});
++
++for (const run of ['sync', 'flushOutbound']) {
++  test(`a pending cross-account move is carried out by ${run}`, async () => {
++    const { a, b, id } = await imported();
++    queueMove(id, b);
++
++    await caldavSync[run]();
++
++    assertMoved({ a, b, id });
++  });
++}
++
++test('the event moves back to its first account the same way', async () => {
++  const { a, b, id } = await imported();
++  queueMove(id, b);
++  await caldavSync.sync();
++  assertMoved({ a, b, id });
++
++  const res = await api('PUT', `/${id}`, { target_caldav_account_id: a.accountId, target_caldav_calendar_url: a.url });
++  assert.equal(res.status, 200);
++  await waitForExternalJobs();
++
++  assert.ok(a.dav.getObject(a.url, FILE), 'the event is not back in A');
++  assert.equal(b.dav.getObject(b.url, FILE), null, 'the event is still in B');
++  assert.equal(row(id).caldav_account_id, a.accountId);
++  assert.equal(row(id).external_object_url, `${a.url}${FILE}`);
++  assertRequestsStayWithTheirAccount({ a, b });
++});
++
++test('the source refuses the delete: the copy stays, the deletion waits in the source account, the row belongs to the destination', async () => {
++  const { a, b, id } = await imported();
++  queueMove(id, b);
++  a.dav.refuse({ method: 'DELETE', status: 409 });
++
++  await caldavSync.sync();
++
++  assert.ok(b.dav.getObject(b.url, FILE), 'no copy in the destination');
++  assert.ok(a.dav.getObject(a.url, FILE), 'fixture: the source was deleted after all');
++  assert.equal(row(id).caldav_account_id, b.accountId);
++  assert.deepEqual(tombstones(), [{ calendar_external_id: a.url, object_url: `${a.url}${FILE}`, caldav_account_id: a.accountId }]);
++
++  // While A keeps refusing, the event stays one row in B (A's copy is hidden).
++  await caldavSync.sync();
++  assert.deepEqual(rowsWithUid().map((x) => x.id), [id]);
++  assert.equal(row(id).caldav_account_id, b.accountId);
++
++  a.dav.allowAll();
++  await caldavSync.sync();
++  assert.equal(a.dav.getObject(a.url, FILE), null, 'the source was never cleaned up');
++  assert.deepEqual(tombstones(), []);
++  assertMoved({ a, b, id });
++});
++
++test('the destination refuses the create: nothing is deleted, the move waits and succeeds later', async () => {
++  const { a, b, id } = await imported();
++  queueMove(id, b);
++  b.dav.refuse({ method: 'PUT', status: 500 });
++
++  await caldavSync.sync();
++
++  assert.ok(a.dav.getObject(a.url, FILE), 'the source was deleted although the copy failed');
++  assert.deepEqual(a.dav.seen('DELETE').map(describe), []);
++  assert.equal(row(id).caldav_account_id, a.accountId);
++  assert.equal(row(id).outbound_move_to, b.url, 'the move was dropped');
++  // 500 is an account-wide refusal: it waits without using up an attempt (#1863).
++  assert.equal(row(id).outbound_attempts, 0);
++
++  b.dav.allowAll();
++  await caldavSync.sync();
++  assertMoved({ a, b, id });
++});
++
++test('the destination account is unreachable: the move waits, the source stays', async () => {
++  const { a, b, id } = await imported();
++  queueMove(id, b);
++  const createClient = async (acc) => {
++    if (acc.id === b.accountId) throw new Error('connect ECONNREFUSED');
++    return createCalDAVClient(acc);
++  };
++
++  await caldavSync.sync({ createClient });
++
++  assert.ok(a.dav.getObject(a.url, FILE));
++  assert.equal(row(id).caldav_account_id, a.accountId);
++  assert.equal(row(id).outbound_move_to, b.url, 'the move was dropped');
++
++  await caldavSync.sync();
++  assertMoved({ a, b, id });
++});
++
++test('the destination calendar is gone from its server: the move is dropped, a pending edit still reaches the source', async () => {
++  const { a, b, id } = await imported();
++  const goneUrl = `${b.dav.origin}/cal/gone/`;
++  db.prepare(`
++    INSERT INTO caldav_calendar_selection (account_id, calendar_url, calendar_name, calendar_color, enabled)
++    VALUES (?, ?, 'Gone', '#4A90E2', 1)
++  `).run(b.accountId, goneUrl);
++  queueMove(id, { accountId: b.accountId, url: goneUrl });
++  db.prepare("UPDATE calendar_events SET title = 'Edited', outbound_dirty = 1 WHERE id = ?").run(id);
++
++  await caldavSync.flushOutbound();
++
++  assert.equal(row(id).outbound_move_to, null, 'the move is still pending');
++  assert.equal(row(id).caldav_account_id, a.accountId);
++  assert.match(a.dav.getObject(a.url, FILE).data, /SUMMARY:Edited/, 'the edit did not reach the source');
++  assert.deepEqual(writesAt(b.dav).map(describe), []);
++});
++
++test('deleted while its move runs: the copy in the destination is deleted too', async () => {
++  const { a, b, id } = await imported();
++  queueMove(id, b);
++  // The user deletes the event the moment the copy reaches B.
++  let ran = false;
++  b.dav.refuse({
++    method: 'PUT', status: 500,
++    when: () => {
++      if (!ran) {
++        ran = true;
++        // What the delete route does: queue the deletion, then delete the row.
++        db.prepare(`
++          INSERT INTO calendar_pending_deletions (source, calendar_external_id, event_external_id, object_url, caldav_account_id)
++          VALUES ('caldav', ?, ?, ?, ?)
++        `).run(a.url, UID, `${a.url}${FILE}`, a.accountId);
++        db.prepare('DELETE FROM calendar_events WHERE id = ?').run(id);
++      }
++      return false;
++    },
++  });
++
++  await caldavSync.flushOutbound();
++  await caldavSync.sync();
++
++  assert.equal(a.dav.getObject(a.url, FILE), null, 'the event is still in the source');
++  assert.equal(b.dav.getObject(b.url, FILE), null, 'the copy in the destination survived the deletion');
++  assert.deepEqual(rowsWithUid(), [], 'the deleted event came back');
++  assertRequestsStayWithTheirAccount({ a, b });
++});
++
++test('switched off (CALDAV_MOVE_ACROSS_ACCOUNTS=false): upstream behaviour, the route refuses and nothing moves', async () => {
++  const { a, b, id } = await imported();
++  process.env.CALDAV_MOVE_ACROSS_ACCOUNTS = 'false';
++
++  const res = await api('PUT', `/${id}`, { target_caldav_account_id: b.accountId, target_caldav_calendar_url: b.url });
++  assert.equal(res.status, 400);
++  assert.match((await res.json()).error, /own account/);
++  assert.equal(row(id).outbound_move_to, null);
++
++  // A move queued while the switch was on is not carried out across accounts.
++  queueMove(id, b);
++  await caldavSync.sync();
++  assert.deepEqual(writesAt(b.dav).map(describe), []);
++  assert.ok(a.dav.getObject(a.url, FILE));
++  assert.equal(row(id).caldav_account_id, a.accountId);
++});
++
++test('a row without an account still cannot get another account as target', async () => {
++  const { b, id } = await imported();
++  db.prepare('UPDATE calendar_events SET caldav_account_id = NULL WHERE id = ?').run(id);
++
++  const res = await api('PUT', `/${id}`, { target_caldav_account_id: b.accountId, target_caldav_calendar_url: b.url });
++  assert.equal(res.status, 400);
++});
++
++test('a calendar of another account that is not enabled is still refused', async () => {
++  const { b, id } = await imported();
++  const offUrl = b.dav.addCollection('off', { name: 'Off' });
++  db.prepare(`
++    INSERT INTO caldav_calendar_selection (account_id, calendar_url, calendar_name, calendar_color, enabled)
++    VALUES (?, ?, 'Off', '#4A90E2', 0)
++  `).run(b.accountId, offUrl);
++
++  const res = await api('PUT', `/${id}`, { target_caldav_account_id: b.accountId, target_caldav_calendar_url: offUrl });
++  assert.equal(res.status, 400);
++  assert.equal(row(id).outbound_move_to, null);
++});
