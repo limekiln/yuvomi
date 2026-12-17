@@ -165,7 +165,10 @@ jobs:
           # Upstream's shopping routes with the memory on, and with it off
           # together with the suites that pin the router table and the
           # OpenAPI document: switched off, patch 0006 must change nothing.
+          # The router-table suite starts the whole server, which needs the
+          # built web app (upstream's CI builds before its tests as well).
           node --test test/test-shopping-routes.js
+          npm run build
           SHOPPING_ITEM_MEMORY=false node --test \
             test/test-shopping-routes.js \
             test/test-router-table.js \
