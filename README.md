@@ -63,8 +63,9 @@ calendar sync; 0006 adds a per-list item memory to the shopping list.
   `test-validate-request-coverage` and `test-path-id-bound` (the forget route
   is registered without an OpenAPI operation), `test-openapi-client-responses`
   and `test-shopping-documents-answers` (the items answer carries the extra
-  field `item_memory`; a client that rejects unknown JSON fields would too).
-  CI runs the first one with the switch off, where it must pass.
+  field `item_memory`, which a client that rejects unknown JSON fields would
+  trip on as well). CI runs the first one with the switch off, where it must
+  pass.
 
 Settings (server environment, e.g. in `.env`; a container restart applies
 them, invalid values fall back to the default and are logged once):
