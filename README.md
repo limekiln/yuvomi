@@ -58,7 +58,13 @@ calendar sync; 0006 adds a per-list item memory to the shopping list.
   differ with this patch whatever the switch says: `test-table-ownership`
   (the fork table has no owner line in `server/table-owners.ts`),
   `test-openapi-coverage` and `test-openapi-reasons` (the fork's forget route
-  is not in the OpenAPI document). The fork's CI does not run them.
+  is not in the OpenAPI document). The fork's CI does not run them. With the
+  switch on, more upstream suites differ by design: `test-router-table`,
+  `test-validate-request-coverage` and `test-path-id-bound` (the forget route
+  is registered without an OpenAPI operation), `test-openapi-client-responses`
+  and `test-shopping-documents-answers` (the items answer carries the extra
+  field `item_memory`; a client that rejects unknown JSON fields would too).
+  CI runs the first one with the switch off, where it must pass.
 
 Settings (server environment, e.g. in `.env`; a container restart applies
 them, invalid values fall back to the default and are logged once):
