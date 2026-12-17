@@ -43,7 +43,7 @@ fork table), openapi-coverage and openapi-reasons (the forget route is
 not in the OpenAPI document).
 ---
  public/pages/shopping.js                      |  24 +-
- public/styles/shopping.css                    |  62 +++
+ public/styles/shopping.css                    |  65 +++
  public/utils/shopping-item-memory.js          | 156 +++++++
  server/db.js                                  |   6 +
  server/routes/shopping/catalog.ts             |   4 +
@@ -55,7 +55,7 @@ not in the OpenAPI document).
  test/test-fork-shopping-item-memory-routes.js | 284 +++++++++++++
  test/test-fork-shopping-item-memory-ui.js     | 400 ++++++++++++++++++
  test/test-fork-shopping-item-memory.js        | 371 ++++++++++++++++
- 13 files changed, 1866 insertions(+), 5 deletions(-)
+ 13 files changed, 1869 insertions(+), 5 deletions(-)
  create mode 100644 public/utils/shopping-item-memory.js
  create mode 100644 server/routes/shopping/item-memory.ts
  create mode 100644 server/services/shopping-item-memory.ts
@@ -143,10 +143,10 @@ index e3333c5..ae587f2 100644
      // die Laufnummer, zu der ihre Artikel gehoeren. Auch eine gecachte - sie
      // IST der Stand, den die Seite zeigt, und liegt er unter der Laufnummer,
 diff --git a/public/styles/shopping.css b/public/styles/shopping.css
-index 1eaf91d..be499fc 100644
+index 1eaf91d..b409023 100644
 --- a/public/styles/shopping.css
 +++ b/public/styles/shopping.css
-@@ -574,6 +574,68 @@
+@@ -574,6 +574,71 @@
    color: var(--color-text-secondary);
  }
  
@@ -157,13 +157,16 @@ index 1eaf91d..be499fc 100644
 + * without catching the row, and the row does not grow.
 + * On wide screens the name field shares its row with amount, category and
 + * the button and is narrow; such a dropdown may then grow past the field to
-+ * the right, up to the width of its content (360px at most). On a phone the
-+ * field spans the row and the dropdown stays as wide as before. */
-+.autocomplete-dropdown:has(.autocomplete-item__forget) {
-+  right: auto;
-+  min-width: 100%;
-+  width: max-content;
-+  max-width: min(360px, calc(100vw - 2 * var(--space-4)));
++ * the right, up to the width of its content (360px at most). Below 1024px
++ * (the breakpoint of that row, see .quick-add__form) the field spans the row
++ * and the dropdown keeps its width: a long name ends in an ellipsis instead. */
++@media (min-width: 1024px) {
++  .autocomplete-dropdown:has(.autocomplete-item__forget) {
++    right: auto;
++    min-width: 100%;
++    width: max-content;
++    max-width: 360px;
++  }
 +}
 +
 +.autocomplete-item:has(> .autocomplete-item__forget) {
