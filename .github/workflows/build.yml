@@ -147,6 +147,30 @@ jobs:
             test/test-caldav-event-account.js \
             test/test-caldav-outbound.js
 
+      - name: Run the shopping item memory tests
+        if: steps.check.outputs.skip != 'true'
+        working-directory: src
+        env:
+          TZ: Europe/Berlin
+        run: |
+          # Patch 0006: the fork's own tests (switch on, the default, and off).
+          node --test \
+            test/test-fork-shopping-item-memory.js \
+            test/test-fork-shopping-item-memory-routes.js \
+            test/test-fork-shopping-item-memory-off.js
+          node --loader ./test/test-browser-loader.mjs --test \
+            test/test-fork-shopping-item-memory-ui.js \
+            test/test-shopping-ux.js \
+            test/test-shopping-ticked-section.js
+          # Upstream's shopping routes with the memory on, and with it off
+          # together with the suites that pin the router table and the
+          # OpenAPI document: switched off, patch 0006 must change nothing.
+          node --test test/test-shopping-routes.js
+          SHOPPING_ITEM_MEMORY=false node --test \
+            test/test-shopping-routes.js \
+            test/test-router-table.js \
+            test/test-openapi-fingerprint.js
+
       - name: Set up Docker Buildx
         if: steps.check.outputs.skip != 'true'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -163,7 +187,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.pick.outputs.version }}
             org.opencontainers.image.revision=${{ steps.src.outputs.sha }}
-            org.opencontainers.image.description=yuvomi ${{ steps.pick.outputs.version }} with patches: screensaver (next random set, slide interval, crossfade), CalDAV moves across accounts
+            org.opencontainers.image.description=yuvomi ${{ steps.pick.outputs.version }} with patches: screensaver (next random set, slide interval, crossfade), CalDAV moves across accounts, shopping item memory per list
           build-args: |
             APP_BUILD_REVISION=${{ steps.src.outputs.sha }}
           provenance: false

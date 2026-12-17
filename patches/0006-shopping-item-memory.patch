@@ -1,0 +1,2130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: limekiln <24456286+limekiln@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 18:35:59 +0100
+Subject: [PATCH] feat(shopping): remember items per list for suggestions and
+ categories (SHOPPING_ITEM_MEMORY, default on)
+
+Upstream's quick-add suggestions read the item rows that are still on a
+list, so "clear checked" and single deletes made them forget, and a typed
+known name got the default category unless a suggestion was picked.
+
+A table of its own (fork_shopping_item_memory, outside the migration
+chain, no foreign keys) remembers per list every name that landed there:
+last category and quantity, use count, last use. TEMP triggers that
+db.js puts on each connection after the migrations feed it from every
+writer (quick add, imports, list duplicates, CalDAV sync, moves,
+un-ticking) and follow category renames and deletions; they never reach
+the database file, so upstream migrations never see them. The install
+prepares one statement per trigger event to check the triggers against
+the schema and skips a database a newer version wrote: a misfit leaves
+the memory off, never an item write broken. Existing items are copied in
+at the first start. The default category, or one that no longer exists,
+never overwrites a remembered real one; an explicit edit does.
+
+- GET /shopping/suggestions?list_id= answers from that list's memory
+  (exact, then prefix, then contains from 2 characters; by use count;
+  spellings merged), with list_memory: true; a failed read answers as
+  upstream does.
+- POST /:listId/items without a category takes the remembered one; with
+  category_chosen: true (picked by hand) its category is remembered, even
+  the default one.
+- GET /:listId/items carries item_memory: true; only then does the
+  client use the memory: category next to each suggestion, a forget
+  button (and Shift+Delete), the form shows the category the server will
+  give the typed name, and the POST leaves the category to the server
+  unless chosen by hand.
+- DELETE /:listId/suggestions?name= forgets a name on a list (fork-only
+  route, registered only while the switch is on).
+
+SHOPPING_ITEM_MEMORY=false/0/no/off: nothing is created or registered,
+the app answers as upstream's. Three upstream suites that read the
+source still differ either way: table-ownership (no owner line for the
+fork table), openapi-coverage and openapi-reasons (the forget route is
+not in the OpenAPI document).
+---
+ public/pages/shopping.js                      |  24 +-
+ public/styles/shopping.css                    |  62 +++
+ public/utils/shopping-item-memory.js          | 156 +++++++
+ server/db.js                                  |   6 +
+ server/routes/shopping/catalog.ts             |   4 +
+ server/routes/shopping/index.ts               |   3 +
+ server/routes/shopping/item-memory.ts         | 138 ++++++
+ server/routes/shopping/items.ts               |   9 +-
+ server/services/shopping-item-memory.ts       | 334 +++++++++++++++
+ test/test-fork-shopping-item-memory-off.js    |  80 ++++
+ test/test-fork-shopping-item-memory-routes.js | 284 +++++++++++++
+ test/test-fork-shopping-item-memory-ui.js     | 400 ++++++++++++++++++
+ test/test-fork-shopping-item-memory.js        | 371 ++++++++++++++++
+ 13 files changed, 1866 insertions(+), 5 deletions(-)
+ create mode 100644 public/utils/shopping-item-memory.js
+ create mode 100644 server/routes/shopping/item-memory.ts
+ create mode 100644 server/services/shopping-item-memory.ts
+ create mode 100644 test/test-fork-shopping-item-memory-off.js
+ create mode 100644 test/test-fork-shopping-item-memory-routes.js
+ create mode 100644 test/test-fork-shopping-item-memory-ui.js
+ create mode 100644 test/test-fork-shopping-item-memory.js
+
+diff --git a/public/pages/shopping.js b/public/pages/shopping.js
+index e3333c5..ae587f2 100644
+--- a/public/pages/shopping.js
++++ b/public/pages/shopping.js
+@@ -17,6 +17,8 @@ import { formRowsHtml, formRowHtml } from '/utils/form-row.js';
+ import { readRowHtml, readDetailsLabel } from '/utils/read-row.js';
+ import { promptModal, openModal, closeModal, captureModalContext, captureOpenContext, isModalContextCurrent, confirmModal, reportFieldError, refocusAfterRender, advancedSection } from '/components/modal.js';
+ import { DEFAULT_CATEGORY_NAME, categoryLabel } from '/utils/shopping-categories.js';
++// Fork (patch 0006): the list's item memory (SHOPPING_ITEM_MEMORY on the server).
++import { noteItemMemory, itemMemoryOn, suggestionsPath, suggestionExtrasHtml, wireForgetButtons, forgetRow, prefillCategory, quickAddBody } from '/utils/shopping-item-memory.js';
+ import { addLocalDays, todayKey } from '/shared/date.js';
+ import { renderKitchenTabsBar, refreshKitchenBadges, setKitchenTabsTrailing } from '/utils/kitchen-tabs.js';
+ import { mayImportMealPlan, mayTransferShoppingToPantry, announceTransfer, transferMessage } from '/utils/kitchen-transfer.js';
+@@ -1849,8 +1851,13 @@ function wireAutocomplete(container) {
+ 
+     autocompleteTimeout = setTimeout(async () => {
+       try {
+-        const data = await api.get(`/shopping/suggestions?q=${encodeURIComponent(q)}`);
++        const listId = state.activeListId;
++        const data = await api.get(suggestionsPath(q, listId));
+         const suggestions = data.data ?? [];
++        // Fork (patch 0006): the form shows the category the server will give the typed name.
++        prefillCategory(container.querySelector('#item-cat-select'), {
++          suggestions, answered: data, typed: input.value, chosen: quickAddCategoryChosen, reset: resetQuickAddCategory,
++        });
+         if (!suggestions.length) { dropdown.hidden = true; return; }
+ 
+         dropdown.replaceChildren();
+@@ -1861,7 +1868,8 @@ function wireAutocomplete(container) {
+         dropdown.insertAdjacentHTML('beforeend', suggestions.map((s, i) =>
+           `<div class="autocomplete-item" data-idx="${i}" data-name="${esc(s.name)}"
+                 data-category="${esc(s.category ?? '')}" data-quantity="${esc(s.quantity ?? '')}"><span>${esc(s.name)}</span>${
+-            tickedItemNamed(s.name) ? `<span class="autocomplete-item__state">${esc(t('shopping.itemStateChecked'))}</span>` : ''}</div>`
++            tickedItemNamed(s.name) ? `<span class="autocomplete-item__state">${esc(t('shopping.itemStateChecked'))}</span>` : ''}${
++            suggestionExtrasHtml(s, data)}</div>`
+         ).join(''));
+         dropdown.hidden = false;
+         activeIdx = -1;
+@@ -1873,6 +1881,8 @@ function wireAutocomplete(container) {
+             dropdown.hidden = true;
+           });
+         });
++        // Fork (patch 0006): the forget buttons of an answer from the list's memory.
++        if (data.list_memory === true) wireForgetButtons(dropdown, { listId, onForgot: () => { activeIdx = -1; } });
+ 
+         if (window.lucide) window.lucide.createIcons({ el: dropdown });
+       } catch { dropdown.hidden = true; }
+@@ -1896,6 +1906,10 @@ function wireAutocomplete(container) {
+       e.preventDefault();
+       applyAutocompleteSuggestion(container, items[activeIdx]);
+       dropdown.hidden = true;
++    } else if (e.key === 'Delete' && e.shiftKey && activeIdx >= 0 && itemMemoryOn(state.activeListId)) {
++      // Fork (patch 0006): Shift+Delete forgets the highlighted name, like a browser's own autocomplete.
++      e.preventDefault();
++      forgetRow(dropdown, items[activeIdx], state.activeListId, () => { activeIdx = -1; });
+     } else if (e.key === 'Escape') {
+       dropdown.hidden = true;
+     }
+@@ -2131,7 +2145,9 @@ function wireQuickAdd(container) {
+         // ein Satz sagt, was aus der Eingabe geworden ist.
+         window.yuvomi.showToast(t('shopping.itemBackToast', { name: revive.name }), 'info', 3000, null, { scope });
+       } else {
+-        const data = await api.post(`/shopping/${state.activeListId}/items`, { name, quantity, category });
++        // Fork (patch 0006): with the list's memory, the category only when chosen by hand.
++        const data = await api.post(`/shopping/${state.activeListId}/items`,
++          quickAddBody({ name, quantity, category }, { chosen: quickAddCategoryChosen, listId: state.activeListId }));
+         acknowledgeOwnChange(data);
+         state.items.push(data.data);
+         // Einfügen in DOM ohne komplettes Re-Render
+@@ -4118,6 +4134,8 @@ async function loadItems(listId, { prefetched = null } = {}) {
+     _itemsListId = listId;
+     settleIntents(state.items, listId, { fromCache, startedAt });
+     state.activeList = data.list ?? null;
++    // Fork (patch 0006): does the server keep this list's item memory?
++    noteItemMemory(listId, data);
+     // Dem Feed sagen, welchen Stand die Seite jetzt haelt: die Antwort traegt
+     // die Laufnummer, zu der ihre Artikel gehoeren. Auch eine gecachte - sie
+     // IST der Stand, den die Seite zeigt, und liegt er unter der Laufnummer,
+diff --git a/public/styles/shopping.css b/public/styles/shopping.css
+index 1eaf91d..be499fc 100644
+--- a/public/styles/shopping.css
++++ b/public/styles/shopping.css
+@@ -574,6 +574,68 @@
+   color: var(--color-text-secondary);
+ }
+ 
++/* Fork (patch 0006): a suggestion from the list's item memory shows its
++ * category and a button that forgets the name. The name takes the room and
++ * gives way last (ellipsis, at least 3em); the category gives way first. The
++ * button is as tall as the row's text plus its padding, so a thumb hits it
++ * without catching the row, and the row does not grow.
++ * On wide screens the name field shares its row with amount, category and
++ * the button and is narrow; such a dropdown may then grow past the field to
++ * the right, up to the width of its content (360px at most). On a phone the
++ * field spans the row and the dropdown stays as wide as before. */
++.autocomplete-dropdown:has(.autocomplete-item__forget) {
++  right: auto;
++  min-width: 100%;
++  width: max-content;
++  max-width: min(360px, calc(100vw - 2 * var(--space-4)));
++}
++
++.autocomplete-item:has(> .autocomplete-item__forget) {
++  display: flex;
++  align-items: center;
++  gap: var(--space-2);
++  padding-block: var(--space-1);
++  padding-inline-end: var(--space-1);
++}
++
++.autocomplete-item:has(> .autocomplete-item__forget) > span:first-child {
++  flex: 1 1 auto;
++  min-width: 3em;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.autocomplete-item__category {
++  flex: 0 4 auto;
++  min-width: 0;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  font-size: var(--text-sm);
++  color: var(--color-text-secondary);
++}
++
++.autocomplete-item__forget {
++  flex: none;
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  width: 40px;
++  height: 40px;
++  padding: 0;
++  border: 0;
++  border-radius: var(--radius-sm);
++  background: transparent;
++  color: var(--color-text-secondary);
++  cursor: pointer;
++}
++
++.autocomplete-item__forget:hover {
++  color: var(--color-danger);
++  background-color: var(--color-surface-hover);
++}
++
+ .autocomplete-item:hover,
+ .autocomplete-item--active {
+   background-color: var(--color-accent-light);
+diff --git a/public/utils/shopping-item-memory.js b/public/utils/shopping-item-memory.js
+new file mode 100644
+index 0000000..9e328ee
+--- /dev/null
++++ b/public/utils/shopping-item-memory.js
+@@ -0,0 +1,156 @@
++/**
++ * Module: Shopping item memory, client side (fork patch 0006)
++ * Purpose: quick add on a list whose server keeps a per-list item memory
++ *          (SHOPPING_ITEM_MEMORY): suggestions from that list's memory, with
++ *          the remembered category shown next to each name and a button to
++ *          forget a name (Shift+Delete on the highlighted row does the same);
++ *          an exact match shows its category in the form; and the POST leaves
++ *          the category to the server unless someone chose one by hand, so
++ *          what the form happened to show never decides it.
++ *
++ * Everything here waits for `item_memory: true` in the items response of the
++ * list (GET /shopping/:listId/items). Without it - an upstream server, the
++ * switch off, upstream's own test stubs - shopping.js does what upstream does.
++ * The hooks in shopping.js are one line each; the logic lives here.
++ */
++
++import { api } from '/api.js';
++import { getLocale } from '/i18n.js';
++import { esc } from '/utils/html.js';
++import { categoryLabel } from '/utils/shopping-categories.js';
++
++/** listId -> whether its items response said `item_memory: true`. */
++const memoryByList = new Map();
++
++/** Notes from an items response whether the server keeps this list's memory. */
++export function noteItemMemory(listId, response) {
++  memoryByList.set(Number(listId), response?.item_memory === true);
++}
++
++export function itemMemoryOn(listId) {
++  return memoryByList.get(Number(listId)) === true;
++}
++
++/** The same rule as the server's nameKey (server/services/shopping-item-memory.ts). */
++export function nameKey(name) {
++  return String(name ?? '').normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
++}
++
++// Two languages of this household's UI, English for every other one. The
++// fork keeps its sentences here instead of in public/locales/*.json, which
++// upstream rewrites with every release.
++const TEXT = {
++  en: {
++    forget: 'Remove “{{name}}” from suggestions',
++    forgetFailed: 'Could not remove “{{name}}” from the suggestions.',
++  },
++  de: {
++    forget: '„{{name}}“ aus den Vorschlägen entfernen',
++    forgetFailed: '„{{name}}“ konnte nicht aus den Vorschlägen entfernt werden.',
++  },
++};
++
++function text(key, params = {}) {
++  const lang = String(getLocale?.() ?? 'en').toLowerCase().split('-')[0];
++  const template = (TEXT[lang] ?? TEXT.en)[key] ?? TEXT.en[key];
++  return template.replace(/\{\{(\w+)\}\}/g, (m, name) => (name in params ? String(params[name]) : m));
++}
++
++/** The suggestions request: with the list while its memory is on, else upstream's. */
++export function suggestionsPath(q, listId) {
++  const path = `/shopping/suggestions?q=${encodeURIComponent(q)}`;
++  return itemMemoryOn(listId) ? `${path}&list_id=${encodeURIComponent(listId)}` : path;
++}
++
++/**
++ * What a suggestion row shows after upstream's name (and "ticked" state):
++ * the remembered category and the forget button. Only for an answer that
++ * came from a list's memory (`list_memory: true`).
++ */
++export function suggestionExtrasHtml(suggestion, answered) {
++  if (answered?.list_memory !== true) return '';
++  const label = text('forget', { name: suggestion.name });
++  const category = suggestion.category
++    ? `<span class="autocomplete-item__category">${esc(categoryLabel(suggestion.category))}</span>`
++    : '';
++  return `${category}<button type="button" class="autocomplete-item__forget" aria-label="${esc(label)}" title="${esc(label)}" tabindex="-1"><i data-lucide="x" class="icon-md" aria-hidden="true"></i></button>`;
++}
++
++/**
++ * Forgets the name of a row on the server, then takes the row out of the
++ * dropdown (closing it when nothing is left), clears the keyboard highlight
++ * (the caller's index starts over in `onForgot`), and puts the default back
++ * if the form showed the forgotten name's category. A refusal keeps the row
++ * and says so.
++ * @returns {Promise<boolean>} whether the name is forgotten
++ */
++export async function forgetRow(dropdown, row, listId, onForgot) {
++  const name = row?.dataset?.name;
++  if (!name) return false;
++  try {
++    await api.delete(`/shopping/${listId}/suggestions?name=${encodeURIComponent(name)}`);
++  } catch {
++    window.yuvomi?.showToast?.(text('forgetFailed', { name }), 'danger');
++    return false;
++  }
++  row.remove();
++  dropdown.querySelectorAll('.autocomplete-item').forEach((el) => el.classList.remove('autocomplete-item--active'));
++  if (shown && nameKey(name) === shown.key && shown.catSelect.value === shown.category) {
++    shown.reset(shown.catSelect);
++    shown = null;
++  }
++  onForgot?.();
++  if (!dropdown.querySelector('.autocomplete-item')) dropdown.hidden = true;
++  return true;
++}
++
++/**
++ * The forget buttons of a freshly drawn dropdown. Mousedown, like the rows:
++ * it comes before the field's blur, and preventDefault keeps the focus (and
++ * with it the dropdown) where it is; stopPropagation keeps the row from
++ * taking the press as a pick.
++ */
++export function wireForgetButtons(dropdown, { listId, onForgot }) {
++  dropdown.querySelectorAll('.autocomplete-item__forget').forEach((button) => {
++    button.addEventListener('mousedown', (e) => {
++      e.preventDefault();
++      e.stopPropagation();
++      return forgetRow(dropdown, button.closest('.autocomplete-item'), listId, onForgot);
++    });
++  });
++}
++
++/** The category prefillCategory put in the form, and for which typed name. */
++let shown = null;
++
++/**
++ * While nobody chose a category by hand, the form shows what the server will
++ * do with the typed name: on an answer from the list's memory, the category
++ * of the exact name if the list knows it, else the default (`reset`) - also
++ * after a picked suggestion whose name was then typed over. The display only:
++ * the POST leaves the category to the server anyway (quickAddBody).
++ */
++export function prefillCategory(catSelect, { suggestions, answered, typed, chosen, reset }) {
++  if (!catSelect || answered?.list_memory !== true || chosen) return;
++  const key = nameKey(typed);
++  const exact = key ? suggestions.find((s) => nameKey(s.name) === key) : undefined;
++  if (exact?.category && [...catSelect.options].some((o) => o.value === exact.category)) {
++    catSelect.value = exact.category;
++    shown = { catSelect, reset, key, category: exact.category };
++  } else {
++    reset(catSelect);
++    shown = null;
++  }
++}
++
++/**
++ * The body of the quick-add POST. While the list's memory is on and nobody
++ * chose a category by hand, it goes without one: the server then takes the
++ * category this list remembers for the name, else the default. A category
++ * chosen by hand goes with `category_chosen: true`, so the server remembers
++ * it even when it is the default one.
++ */
++export function quickAddBody({ name, quantity, category }, { chosen, listId }) {
++  if (!itemMemoryOn(listId)) return { name, quantity, category };
++  return chosen ? { name, quantity, category, category_chosen: true } : { name, quantity };
++}
+diff --git a/server/db.js b/server/db.js
+index e9a1708..8f4a999 100644
+--- a/server/db.js
++++ b/server/db.js
+@@ -26,6 +26,7 @@ import { createLogger } from './logger.js';
+ import { acquireInstanceLock } from './utils/instance-lock.js';
+ import { resolveDbPath, secretsDirFor } from './utils/db-path.js';
+ import { groupBatchesIntoProducts, productKey } from './services/pantry-products.js';
++import { installItemMemory } from './services/shopping-item-memory.ts';
+ import { MIGRATIONS as MIGRATION_FILES } from './migrations/index.ts';
+ import {
+   migrate as migrateDatabase, reconcileCriticalSchema as reconcileSchema, unknownMigrationVersions,
+@@ -518,6 +519,11 @@ function init({ plaintextBackup = true } = {}) {
+   // outdated, and the newer version adopts on its own next start.
+   if (unknown.length === 0) adoptOrphanPantryBatches(db);
+ 
++  // Fork (patch 0006, SHOPPING_ITEM_MEMORY): the per-list shopping item memory.
++  // Its triggers live on this connection only, so they go on after the
++  // migrations and again on every connection init() opens.
++  installItemMemory(db);
++
+   // Erst hier steht garantiert eine beschriebene Datei auf der Platte. Der
+   // Header ist der einzige Beleg, der nicht auf einer API-Zusage beruht.
+   if (DB_KEY) assertStoredEncrypted();
+diff --git a/server/routes/shopping/catalog.ts b/server/routes/shopping/catalog.ts
+index 3fc953f..6093d86 100644
+--- a/server/routes/shopping/catalog.ts
++++ b/server/routes/shopping/catalog.ts
+@@ -10,6 +10,7 @@ import {
+   pathId,
+   bodyId,
+ } from './core.ts';
++import { answerSuggestionsFromMemory } from './item-memory.ts';
+ 
+ export function registerCatalogRoutes(router: any) {
+   // --------------------------------------------------------
+@@ -31,6 +32,9 @@ export function registerCatalogRoutes(router: any) {
+   // Alphabet liegt.
+   // --------------------------------------------------------
+   router.get('/suggestions', validateRequest(), (req: any, res: any) => {
++    // Fork (patch 0006): with list_id, the suggestions come from that list's
++    // item memory, which outlives cleared items (SHOPPING_ITEM_MEMORY).
++    if (answerSuggestionsFromMemory(req, res)) return;
+     const q = (req.query.q ?? '').trim();
+     if (q.length < 1) return res.json({ data: [] });
+ 
+diff --git a/server/routes/shopping/index.ts b/server/routes/shopping/index.ts
+index 366d5b6..f347de5 100644
+--- a/server/routes/shopping/index.ts
++++ b/server/routes/shopping/index.ts
+@@ -13,6 +13,7 @@ import { registerCategoryRoutes } from './categories.ts';
+ import { registerSendRecipientsRoute, registerHandoverRoutes } from './handover.ts';
+ import { registerCatalogRoutes } from './catalog.ts';
+ import { registerItemRoutes, registerListItemRoutes, registerCheckedItemsRoute } from './items.ts';
++import { registerItemMemoryRoutes } from './item-memory.ts';
+ 
+ const router = express.Router();
+ 
+@@ -20,6 +21,8 @@ registerVersionRoute(router);
+ registerCategoryRoutes(router);
+ registerSendRecipientsRoute(router);
+ registerCatalogRoutes(router);
++// Fork (patch 0006): DELETE /:listId/suggestions, only while SHOPPING_ITEM_MEMORY is on.
++registerItemMemoryRoutes(router);
+ registerItemRoutes(router);
+ registerListRoutes(router);
+ registerListItemRoutes(router);
+diff --git a/server/routes/shopping/item-memory.ts b/server/routes/shopping/item-memory.ts
+new file mode 100644
+index 0000000..ddab53e
+--- /dev/null
++++ b/server/routes/shopping/item-memory.ts
+@@ -0,0 +1,138 @@
++/**
++ * Module: Shopping lists (item memory, fork patch 0006)
++ * Purpose: the routes and route hooks of the per-list item memory
++ *          (server/services/shopping-item-memory.ts):
++ *            - GET /suggestions?q=&list_id= answers from that list's memory,
++ *              with `list_memory: true`; without list_id, upstream's answer;
++ *            - POST /:listId/items without a category takes the remembered one;
++ *              with `category_chosen: true` (the fork client: picked by hand)
++ *              its category is remembered, even the default one;
++ *            - GET /:listId/items carries `item_memory: true`, which switches
++ *              the client to the list's memory;
++ *            - DELETE /:listId/suggestions?name= forgets a name on a list.
++ *          With SHOPPING_ITEM_MEMORY off, or the memory not installed, every
++ *          hook steps aside and the forget route is not registered (off), so
++ *          router and answers are upstream's. A read of the memory that fails
++ *          falls back to upstream's answer too.
++ *          The forget route is not in the OpenAPI document (a fork-only route);
++ *          the /api/v1 gates (session, module access: `shopping: write`, CSRF)
++ *          apply to it like to every route.
++ */
++
++import * as db from '../../db.js';
++import { createLogger } from '../../logger.js';
++import { MAX_TITLE } from '../../api/formats.ts';
++import {
++  itemMemoryEnabled,
++  itemMemoryActive,
++  suggestFromMemory,
++  rememberedCategory,
++  rememberCategory,
++  forgetFromMemory,
++} from '../../services/shopping-item-memory.ts';
++import { bodyId } from './core.ts';
++
++const log = createLogger('Shopping');
++let warned = false;
++
++/** A failed read of the memory: upstream's answer instead, said once in the log. */
++function readFailed(what: string, err: any): void {
++  if (warned) return;
++  warned = true;
++  log.warn(`Shopping item memory: ${what} failed, answering as upstream does: ${err?.message ?? err}`);
++}
++
++function listExists(listId: number): boolean {
++  return Boolean(db.get().prepare('SELECT 1 FROM shopping_lists WHERE id = ?').get(listId));
++}
++
++const LIST_GONE = { error: 'List not found.', code: 404, reason: 'shopping_list_not_found' };
++
++/**
++ * GET /suggestions with a list_id, while the memory is on: the suggestions of
++ * that list's memory. A list_id that is no list id is a 400, a list that does
++ * not exist a 404.
++ * @returns whether it answered (false: upstream's route goes on)
++ */
++export function answerSuggestionsFromMemory(req: any, res: any): boolean {
++  const raw = req.query?.list_id;
++  if (raw === undefined || !itemMemoryActive(db.get())) return false;
++  const listId = bodyId(raw);
++  if (listId === null) {
++    res.status(400).json({ error: 'list_id must be a list id.', code: 400, reason: 'validation' });
++    return true;
++  }
++  if (!listExists(listId)) {
++    res.status(404).json(LIST_GONE);
++    return true;
++  }
++  const q = typeof req.query.q === 'string' ? req.query.q : '';
++  let data;
++  try {
++    data = suggestFromMemory(db.get(), listId, q);
++  } catch (err) {
++    readFailed('suggestions', err);
++    return false;
++  }
++  res.json({ data, list_memory: true });
++  return true;
++}
++
++/**
++ * The category for POST /:listId/items when the request names none (missing,
++ * null or ""): the one this list remembers for the name, if it still exists.
++ * Null when a category was named, the memory is off, or the name is unknown.
++ */
++export function categoryFromItemMemory(req: any, listId: number, validNames: string[]): string | null {
++  const named = req.body?.category;
++  if (named !== undefined && named !== null && named !== '') return null;
++  if (!itemMemoryActive(db.get())) return null;
++  try {
++    const remembered = rememberedCategory(db.get(), listId, req.body?.name);
++    return remembered !== null && validNames.includes(remembered) ? remembered : null;
++  } catch (err) {
++    readFailed('the remembered category', err);
++    return null;
++  }
++}
++
++/**
++ * After POST /:listId/items: a category picked by hand (`category_chosen: true`
++ * with a category) is remembered as it is, even the default one, which the
++ * triggers keep from overwriting a remembered category - a client that always
++ * sends what its form shows would otherwise undo the memory.
++ */
++export function rememberChosenCategory(req: any, item: any): void {
++  const named = req.body?.category;
++  if (req.body?.category_chosen !== true || typeof named !== 'string' || named === '' || !item) return;
++  if (!itemMemoryActive(db.get())) return;
++  try {
++    rememberCategory(db.get(), item.list_id, item.name, item.category);
++  } catch (err) {
++    readFailed('remembering a chosen category', err);
++  }
++}
++
++/** Extra fields of the items response: `item_memory: true` while the memory is on. */
++export function itemMemoryFields(): { item_memory?: true } {
++  return itemMemoryActive(db.get()) ? { item_memory: true } : {};
++}
++
++/** DELETE /:listId/suggestions?name= - only while the memory is on. */
++export function registerItemMemoryRoutes(router: any): void {
++  if (!itemMemoryEnabled()) return;
++
++  // Response: { data: { removed } } - every spelling of the name on this list.
++  // Forgetting a name that is not remembered is no error (removed: 0).
++  router.delete('/:listId/suggestions', function forgetSuggestion(req: any, res: any) {
++    const listId = bodyId(req.params.listId);
++    if (listId === null) return res.status(400).json({ error: 'Invalid list ID.', code: 400, reason: 'validation' });
++    const name = req.query?.name;
++    if (typeof name !== 'string' || !name.trim() || name.trim().length > MAX_TITLE) {
++      return res.status(400).json({ error: `name must be an item name of 1 to ${MAX_TITLE} characters.`, code: 400, reason: 'validation' });
++    }
++    if (!listExists(listId)) return res.status(404).json(LIST_GONE);
++    const removed = itemMemoryActive(db.get()) ? forgetFromMemory(db.get(), listId, name) : 0;
++    res.json({ data: { removed } });
++  });
++}
+diff --git a/server/routes/shopping/items.ts b/server/routes/shopping/items.ts
+index 95318a6..0718b5e 100644
+--- a/server/routes/shopping/items.ts
++++ b/server/routes/shopping/items.ts
+@@ -33,6 +33,7 @@ import {
+   loadListItems,
+   ACCEPTS_NEW_ITEMS_SQL,
+ } from './core.ts';
++import { categoryFromItemMemory, itemMemoryFields, rememberChosenCategory } from './item-memory.ts';
+ 
+ // --------------------------------------------------------
+ // Laufnummern (Migration v196): eine je Liste, bewegt von Triggern bei jeder
+@@ -443,7 +444,8 @@ export function registerListItemRoutes(router: any) {
+     // Antworten beim Oeffnen - Laufnummern zuerst oder Artikel zuerst -, ob
+     // eine Aenderung dazwischen bis zur uebernaechsten verloren geht.
+     // Synchron mit dem Lesen der Artikel, also derselbe Stand.
+-    res.json({ data: loadListItems(listId, categories), list, categories, version: listVersion(list.id) });
++    // Fork (patch 0006): `item_memory: true` switches the client to the list's item memory.
++    res.json({ data: loadListItems(listId, categories), list, categories, version: listVersion(list.id), ...itemMemoryFields() });
+   });
+ 
+   // --------------------------------------------------------
+@@ -534,7 +536,8 @@ export function registerListItemRoutes(router: any) {
+     // direkter API-Aufruf).
+     const validNames = validCategoryNames();
+     const defaultCat = (validNames.includes('Sonstiges') ? 'Sonstiges' : validNames.at(-1)) ?? 'Sonstiges';
+-    const requestedCat = req.body.category || defaultCat;
++    // Fork (patch 0006): without a category, the one this list remembers for the name.
++    const requestedCat = req.body.category || categoryFromItemMemory(req, listId, validNames) || defaultCat;
+ 
+     const vName  = str(req.body.name, 'name', { max: MAX_TITLE });
+     const vQty   = str(req.body.quantity, 'quantity', { max: MAX_SHORT, required: false });
+@@ -554,6 +557,8 @@ export function registerListItemRoutes(router: any) {
+     const item = db.get()
+       .prepare('SELECT * FROM shopping_items WHERE id = ?')
+       .get(result.lastInsertRowid);
++    // Fork (patch 0006): a category picked by hand is remembered, even the default one.
++    rememberChosenCategory(req, item);
+     res.status(201).json({ data: item, list_change });
+     // Gehört die Liste zu einer gespiegelten CalDAV-Liste, wandert der neue
+     // Artikel gleich mit (#831) - sonst hinge er bis zum nächsten Sync-Intervall
+diff --git a/server/services/shopping-item-memory.ts b/server/services/shopping-item-memory.ts
+new file mode 100644
+index 0000000..7ba762f
+--- /dev/null
++++ b/server/services/shopping-item-memory.ts
+@@ -0,0 +1,334 @@
++/**
++ * Module: Shopping item memory (fork patch 0006)
++ * Purpose: remembers, per shopping list, every item name that was put on it -
++ *          with the category and quantity it last had, how often it landed
++ *          there and when - so the quick-add suggestions and the category of
++ *          a typed known name survive "clear checked" and single deletes,
++ *          which remove the item rows upstream's suggestions read.
++ *
++ * The memory is a table of its own, `fork_shopping_item_memory`, created with
++ * IF NOT EXISTS outside upstream's migration chain (a fork migration would
++ * take a number upstream will use, and the app refuses to start on unknown
++ * migration versions). It has no foreign keys to upstream tables, so no
++ * upstream table rebuild can leave it pointing nowhere.
++ *
++ * It is fed by TEMP triggers: they exist on the connection only, never in the
++ * database file, so upstream's migrations (table rebuilds, DROP COLUMN) never
++ * meet them, and going back to the upstream image leaves just an unused
++ * table. They catch every writer - quick add, meal-plan and pantry imports,
++ * list duplicates, the CalDAV sync, moves - without a hook in each route.
++ * db.js installs them in init(), after the migrations, on every connection it
++ * opens (a restore opens a new one). The install checks them against the
++ * schema first and skips a database a newer version wrote; either way a
++ * misfit leaves the memory off, never an item write broken.
++ *
++ * Switch: SHOPPING_ITEM_MEMORY (default on); false/0/no/off restores
++ * upstream's behaviour: nothing is created, nothing is answered from here.
++ *
++ * This module never imports db.js (db.js imports it): the database is passed in.
++ */
++
++import { createLogger } from '../logger.js';
++import { unknownMigrationVersions } from '../db/migrate.ts';
++
++const log = createLogger('Shopping');
++
++const SWITCH = 'SHOPPING_ITEM_MEMORY';
++const TABLE = 'fork_shopping_item_memory';
++let reportedInvalid: string | null = null;
++
++/** The connections this module installed itself on. */
++const installed = new WeakSet<object>();
++
++/** Is the item memory switched on? Read on every call, default on. */
++export function itemMemoryEnabled(): boolean {
++  const raw = process.env[SWITCH];
++  if (raw === undefined || raw.trim() === '') return true;
++  const value = raw.trim().toLowerCase();
++  if (['true', '1', 'yes', 'on'].includes(value)) return true;
++  if (['false', '0', 'no', 'off'].includes(value)) return false;
++  if (reportedInvalid !== raw) {
++    reportedInvalid = raw;
++    log.warn(`${SWITCH}="${raw}" is not a boolean (true/false); using the default (on).`);
++  }
++  return true;
++}
++
++/**
++ * The form of a name that decides whether two names are the same item:
++ * composed Unicode, trimmed, inner whitespace collapsed, lower case
++ * (`toLowerCase()` folds umlauts too, unlike SQLite's lower()). The client
++ * uses the same rule (public/utils/shopping-item-memory.js).
++ */
++export function nameKey(name: unknown): string {
++  return String(name ?? '').normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
++}
++
++// The category an item gets when nobody named one: "Sonstiges" while the
++// household has it, else the last one in shop order - the rule of
++// POST /:listId/items. Written once as SQL for the triggers.
++const DEFAULT_CATEGORY_SQL = `COALESCE(
++      (SELECT name FROM shopping_categories WHERE name = 'Sonstiges'),
++      (SELECT name FROM shopping_categories ORDER BY sort_order DESC, id DESC LIMIT 1))`;
++
++/**
++ * SQL: is this category no statement about where the household files an
++ * item? True for the default category (what an import, a sync or an API call
++ * without a category gets) and for a category that no longer exists (a sync
++ * writing the old name of a renamed category).
++ */
++const saysNothing = (category: string) =>
++  `(${category} = ${DEFAULT_CATEGORY_SQL} OR ${category} NOT IN (SELECT name FROM shopping_categories))`;
++
++const NOW_SQL = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
++
++// An item landed on a list (added, moved in, renamed, un-ticked): one more use.
++// Its category replaces the remembered one unless it says nothing (above)
++// while a remembered one exists.
++const LANDED_SQL = `
++    INSERT INTO ${TABLE} (list_id, name, category, quantity, use_count, last_used)
++    VALUES (NEW.list_id, trim(NEW.name), NEW.category, NEW.quantity, 1, ${NOW_SQL})
++    ON CONFLICT(list_id, name) DO UPDATE SET
++      use_count = use_count + 1,
++      last_used = excluded.last_used,
++      quantity  = excluded.quantity,
++      category  = CASE
++        WHEN excluded.category IS NULL THEN category
++        WHEN category IS NOT NULL AND ${saysNothing('excluded.category')} THEN category
++        ELSE excluded.category
++      END;`;
++
++const TRIGGERS_SQL = `
++  CREATE TEMP TRIGGER IF NOT EXISTS fork_item_memory_item_added
++  AFTER INSERT ON main.shopping_items
++  WHEN trim(NEW.name) <> ''
++  BEGIN ${LANDED_SQL}
++  END;
++
++  CREATE TEMP TRIGGER IF NOT EXISTS fork_item_memory_item_landed
++  AFTER UPDATE OF list_id, name, is_checked ON main.shopping_items
++  WHEN trim(NEW.name) <> '' AND (NEW.list_id IS NOT OLD.list_id OR NEW.name IS NOT OLD.name
++    OR (OLD.is_checked = 1 AND NEW.is_checked = 0))
++  BEGIN ${LANDED_SQL}
++  END;
++
++  -- A category set on the item itself is a statement about it, even the
++  -- default - but only about a name the memory still has (an edit is no
++  -- landing, so a forgotten name stays forgotten), and only a category that
++  -- exists (upstream renames a category by updating its items first).
++  CREATE TEMP TRIGGER IF NOT EXISTS fork_item_memory_item_category
++  AFTER UPDATE OF category ON main.shopping_items
++  WHEN NEW.category IS NOT OLD.category AND NEW.category IN (SELECT name FROM shopping_categories)
++  BEGIN
++    UPDATE ${TABLE} SET category = NEW.category WHERE list_id = NEW.list_id AND name = trim(NEW.name);
++  END;
++
++  CREATE TEMP TRIGGER IF NOT EXISTS fork_item_memory_item_quantity
++  AFTER UPDATE OF quantity ON main.shopping_items
++  WHEN NEW.quantity IS NOT OLD.quantity
++  BEGIN
++    UPDATE ${TABLE} SET quantity = NEW.quantity WHERE list_id = NEW.list_id AND name = trim(NEW.name);
++  END;
++
++  CREATE TEMP TRIGGER IF NOT EXISTS fork_item_memory_list_deleted
++  AFTER DELETE ON main.shopping_lists
++  BEGIN
++    DELETE FROM ${TABLE} WHERE list_id = OLD.id;
++  END;
++
++  CREATE TEMP TRIGGER IF NOT EXISTS fork_item_memory_category_renamed
++  AFTER UPDATE OF name ON main.shopping_categories
++  WHEN NEW.name IS NOT OLD.name
++  BEGIN
++    UPDATE ${TABLE} SET category = NEW.name WHERE category = OLD.name;
++  END;
++
++  -- Upstream moves the items of a deleted category to the first one in shop
++  -- order; the memory follows the same way.
++  CREATE TEMP TRIGGER IF NOT EXISTS fork_item_memory_category_deleted
++  AFTER DELETE ON main.shopping_categories
++  BEGIN
++    UPDATE ${TABLE}
++    SET category = (SELECT name FROM shopping_categories ORDER BY sort_order ASC, id ASC LIMIT 1)
++    WHERE category = OLD.name;
++  END;
++`;
++
++/**
++ * One row per list and name of the items that exist: the newest quantity, and
++ * the newest category that says something (see saysNothing), else the newest
++ * category - what the triggers would have remembered, had they seen the items.
++ */
++const NEWEST_OF_NAME = `FROM shopping_items j WHERE j.list_id = i.list_id AND trim(j.name) = trim(i.name)`;
++const BACKFILL_SQL = `
++  INSERT INTO ${TABLE} (list_id, name, category, quantity, use_count, last_used)
++  SELECT i.list_id, trim(i.name),
++    COALESCE(
++      (SELECT j.category ${NEWEST_OF_NAME} AND NOT ${saysNothing('j.category')}
++        ORDER BY j.created_at DESC, j.id DESC LIMIT 1),
++      (SELECT j.category ${NEWEST_OF_NAME} ORDER BY j.created_at DESC, j.id DESC LIMIT 1)),
++    (SELECT j.quantity ${NEWEST_OF_NAME} ORDER BY j.created_at DESC, j.id DESC LIMIT 1),
++    COUNT(*), MAX(i.created_at)
++  FROM shopping_items i
++  WHERE trim(i.name) <> ''
++  GROUP BY i.list_id, trim(i.name)`;
++
++/**
++ * One statement per trigger event, prepared and never run. Preparing compiles
++ * the triggers into each statement, and SQLite resolves a trigger's columns
++ * only then, not at CREATE TRIGGER: a schema they no longer fit (an upstream
++ * migration renamed or dropped a column they read) fails here, inside the
++ * install, instead of in every later item write.
++ */
++const SELF_CHECK_SQL = [
++  "INSERT INTO main.shopping_items (list_id, name) SELECT 0, '' WHERE 0",
++  'UPDATE main.shopping_items SET list_id = list_id, name = name, is_checked = is_checked, category = category, quantity = quantity WHERE 0',
++  'DELETE FROM main.shopping_lists WHERE 0',
++  'UPDATE main.shopping_categories SET name = name WHERE 0',
++  'DELETE FROM main.shopping_categories WHERE 0',
++];
++
++/**
++ * Creates the table (first time: filled from the items that exist), drops rows
++ * of lists that are gone, puts the triggers on this connection and checks
++ * that they fit the schema; all of it or nothing. Not on a database a newer
++ * version wrote (DB_ALLOW_NEWER_SCHEMA): its schema is unknown here. Safe to
++ * call again. Never throws: without the memory the shopping list works as
++ * upstream's does, so a failure here is logged and nothing else.
++ * @returns whether the memory is installed on this connection
++ */
++export function installItemMemory(database: any): boolean {
++  if (!itemMemoryEnabled()) return false;
++  if (installed.has(database)) return true;
++  try {
++    if (unknownMigrationVersions(database).length > 0) {
++      log.warn('Shopping item memory not installed: this database was written by a newer version (suggestions work as upstream\'s).');
++      return false;
++    }
++    database.transaction(() => {
++      const existed = Boolean(database.prepare(
++        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
++      ).get(TABLE));
++      // The name written out: upstream's table-ownership suite reads it from the source.
++      database.exec(`
++        CREATE TABLE IF NOT EXISTS fork_shopping_item_memory (
++          id         INTEGER PRIMARY KEY,
++          list_id    INTEGER NOT NULL,
++          name       TEXT    NOT NULL,
++          category   TEXT,
++          quantity   TEXT,
++          use_count  INTEGER NOT NULL DEFAULT 0,
++          last_used  TEXT    NOT NULL,
++          UNIQUE (list_id, name)
++        )`);
++      if (!existed) database.exec(BACKFILL_SQL);
++      database.exec(`DELETE FROM ${TABLE} WHERE list_id NOT IN (SELECT id FROM shopping_lists)`);
++      database.exec(TRIGGERS_SQL);
++      for (const sql of SELF_CHECK_SQL) database.prepare(sql);
++    })();
++    installed.add(database);
++    return true;
++  } catch (err: any) {
++    log.warn(`Shopping item memory not installed (suggestions work as upstream's): ${err?.message ?? err}`);
++    return false;
++  }
++}
++
++/** On, and installed on this connection (db.js installs it on every connection it opens). */
++export function itemMemoryActive(database: any): boolean {
++  return itemMemoryEnabled() && installed.has(database);
++}
++
++/** The category an item gets without one (see DEFAULT_CATEGORY_SQL); null without categories. */
++export function defaultCategory(database: any): string | null {
++  return database.prepare(`SELECT ${DEFAULT_CATEGORY_SQL} AS name`).get()?.name ?? null;
++}
++
++type MemoryRow = { id: number; name: string; category: string | null; quantity: string | null; use_count: number; last_used: string };
++type Group = { key: string; rows: MemoryRow[]; uses: number };
++
++function rowsOf(database: any, listId: number): MemoryRow[] {
++  return database.prepare(
++    `SELECT id, name, category, quantity, use_count, last_used FROM ${TABLE} WHERE list_id = ?`
++  ).all(listId);
++}
++
++/** Newest first: last use, then the later row. */
++function newestFirst(a: MemoryRow, b: MemoryRow): number {
++  if (a.last_used !== b.last_used) return a.last_used < b.last_used ? 1 : -1;
++  return b.id - a.id;
++}
++
++function categoryNames(database: any): Set<string> {
++  return new Set(database.prepare('SELECT name FROM shopping_categories').all().map((r: any) => r.name));
++}
++
++/** The newest category of these rows that still exists, else null. */
++function liveCategory(rows: MemoryRow[], valid: Set<string>): string | null {
++  return rows.find((r) => r.category != null && valid.has(r.category))?.category ?? null;
++}
++
++/**
++ * Suggestions for what was typed, from this list's memory: the exact name
++ * first, then names that start with it, then names that contain it (only from
++ * two characters on - one letter is in almost every name). Within each, the
++ * most used first, then the most recently used. Spellings of the same name
++ * merge; the newest one gives name, category and quantity. A category that no
++ * longer exists comes back as the default one, never as a dead option.
++ */
++export function suggestFromMemory(database: any, listId: number, q: string, limit = 8) {
++  const typed = nameKey(q);
++  if (!typed) return [];
++  const groups = new Map<string, Group>();
++  for (const row of rowsOf(database, listId)) {
++    const key = nameKey(row.name);
++    if (!key.includes(typed)) continue;
++    const group = groups.get(key) ?? { key, rows: [], uses: 0 };
++    group.rows.push(row);
++    group.uses += row.use_count;
++    groups.set(key, group);
++  }
++  const tier = (key: string) => (key === typed ? 0 : key.startsWith(typed) ? 1 : 2);
++  const ranked = [...groups.values()]
++    .filter((g) => tier(g.key) < 2 || typed.length >= 2)
++    .map((g) => ({ ...g, rows: g.rows.sort(newestFirst) }))
++    .sort((a, b) => tier(a.key) - tier(b.key)
++      || b.uses - a.uses
++      || newestFirst(a.rows[0], b.rows[0])
++      || a.key.localeCompare(b.key));
++  const valid = categoryNames(database);
++  const fallback = defaultCategory(database);
++  return ranked.slice(0, limit).map((g) => ({
++    name: g.rows[0].name,
++    category: liveCategory(g.rows, valid) ?? fallback,
++    quantity: g.rows[0].quantity ?? null,
++  }));
++}
++
++/** The remembered category of this name on this list, if it still exists; else null. */
++export function rememberedCategory(database: any, listId: number, name: unknown): string | null {
++  const key = nameKey(name);
++  if (!key) return null;
++  const rows = rowsOf(database, listId).filter((r) => nameKey(r.name) === key).sort(newestFirst);
++  return liveCategory(rows, categoryNames(database));
++}
++
++/** Forgets every spelling of this name on this list. @returns the number of rows removed */
++export function forgetFromMemory(database: any, listId: number, name: unknown): number {
++  const key = nameKey(name);
++  if (!key) return 0;
++  const ids = rowsOf(database, listId).filter((r) => nameKey(r.name) === key).map((r) => r.id);
++  const remove = database.prepare(`DELETE FROM ${TABLE} WHERE id = ?`);
++  database.transaction(() => { for (const id of ids) remove.run(id); })();
++  return ids.length;
++}
++
++/**
++ * Sets the remembered category of a name that just landed on this list - for
++ * a category someone picked by hand, which the triggers cannot tell from the
++ * default a client sends when nobody picked one.
++ */
++export function rememberCategory(database: any, listId: number, name: unknown, category: string): void {
++  database.prepare(`UPDATE ${TABLE} SET category = ? WHERE list_id = ? AND name = trim(?)`)
++    .run(category, listId, String(name ?? ''));
++}
+diff --git a/test/test-fork-shopping-item-memory-off.js b/test/test-fork-shopping-item-memory-off.js
+new file mode 100644
+index 0000000..e043a69
+--- /dev/null
++++ b/test/test-fork-shopping-item-memory-off.js
+@@ -0,0 +1,80 @@
++/**
++ * Fork test (patch 0006) with SHOPPING_ITEM_MEMORY=false: the shopping routes
++ * behave exactly as upstream's - no memory table, list_id ignored, no
++ * remembered category, no `item_memory` flag, no forget route.
++ *
++ * Run (native deps, so inside the app image):
++ *   node --test test/test-fork-shopping-item-memory-off.js
++ */
++
++process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-secret';
++process.env.DB_PATH = ':memory:';
++process.env.SHOPPING_ITEM_MEMORY = 'false';
++
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { createShoppingDocumentsApp } from './shopping-documents-app.js';
++
++const dbmod = await import('../server/db.js');
++const db = dbmod.get();
++
++const U = db.prepare(`INSERT INTO users (username, display_name, password_hash, role) VALUES ('u','U','x','member')`).run().lastInsertRowid;
++const app = await createShoppingDocumentsApp({
++  mount: ['shopping'],
++  auth: (req, _res, next) => {
++    req.authUserId = U;
++    req.authRole = 'member';
++    req.session = { userId: U, role: 'member' };
++    next();
++  },
++});
++const server = app.listen(0, '127.0.0.1');
++const baseUrl = await new Promise((r) => server.on('listening', () => r(`http://127.0.0.1:${server.address().port}`)));
++test.after(() => server.close());
++
++async function call(method, path, body) {
++  const res = await fetch(`${baseUrl}/api/v1/shopping${path}`, {
++    method,
++    headers: body ? { 'Content-Type': 'application/json' } : undefined,
++    body: body ? JSON.stringify(body) : undefined,
++  });
++  let json = null;
++  try { json = await res.json(); } catch { /* empty */ }
++  return { status: res.status, body: json };
++}
++
++const newList = async (name) => (await call('POST', '/', { name })).body.data.id;
++
++test('no memory table and no triggers on the connection', () => {
++  assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'fork_shopping_item_memory'").get(), undefined);
++  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_temp_master WHERE type = 'trigger'").get().n, 0);
++});
++
++test('list_id is ignored: the suggestions are upstream\'s, across lists, without list_memory', async () => {
++  const a = await newList('A');
++  const b = await newList('B');
++  await call('POST', `/${a}/items`, { name: 'Bananen', category: 'Obst & Gemüse' });
++  const r = await call('GET', `/suggestions?q=Ban&list_id=${b}`);
++  assert.equal(r.status, 200);
++  assert.deepEqual(r.body, { data: [{ name: 'Bananen', category: 'Obst & Gemüse', quantity: null }] });
++});
++
++test('a POST without a category gets the default, also for a known name', async () => {
++  const list = await newList('C');
++  await call('POST', `/${list}/items`, { name: 'Butter', category: 'Milchprodukte' });
++  const r = await call('POST', `/${list}/items`, { name: 'Butter' });
++  assert.equal(r.body.data.category, 'Sonstiges');
++});
++
++test('the items carry no item_memory flag', async () => {
++  const list = await newList('D');
++  const r = await call('GET', `/${list}/items`);
++  assert.equal(r.status, 200);
++  assert.equal('item_memory' in r.body, false);
++});
++
++test('there is no forget route', async () => {
++  const list = await newList('E');
++  const r = await call('DELETE', `/${list}/suggestions?name=Butter`);
++  assert.equal(r.status, 404);
++});
+diff --git a/test/test-fork-shopping-item-memory-routes.js b/test/test-fork-shopping-item-memory-routes.js
+new file mode 100644
+index 0000000..7959650
+--- /dev/null
++++ b/test/test-fork-shopping-item-memory-routes.js
+@@ -0,0 +1,284 @@
++/**
++ * Fork test (patch 0006): the routes of the per-list shopping item memory -
++ * suggestions from the memory (GET /suggestions?list_id=), the remembered
++ * category for a POST without one, the `item_memory` flag of the items
++ * response and the forget route (DELETE /:listId/suggestions?name=).
++ * The same routes with the switch off: test-fork-shopping-item-memory-off.js.
++ *
++ * Run (native deps, so inside the app image):
++ *   node --test test/test-fork-shopping-item-memory-routes.js
++ */
++
++process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-secret';
++process.env.DB_PATH = ':memory:';
++delete process.env.SHOPPING_ITEM_MEMORY;
++
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { createShoppingDocumentsApp } from './shopping-documents-app.js';
++
++const dbmod = await import('../server/db.js');
++const db = dbmod.get();
++const { sessionModuleAccessRequirement } = await import('../server/scopes.js');
++
++const U = db.prepare(`INSERT INTO users (username, display_name, password_hash, role) VALUES ('u','U','x','member')`).run().lastInsertRowid;
++const app = await createShoppingDocumentsApp({
++  mount: ['shopping'],
++  auth: (req, _res, next) => {
++    req.authUserId = U;
++    req.authRole = 'member';
++    req.session = { userId: U, role: 'member' };
++    next();
++  },
++});
++const server = app.listen(0, '127.0.0.1');
++const baseUrl = await new Promise((r) => server.on('listening', () => r(`http://127.0.0.1:${server.address().port}`)));
++test.after(() => server.close());
++
++async function call(method, path, body) {
++  const res = await fetch(`${baseUrl}/api/v1/shopping${path}`, {
++    method,
++    headers: body ? { 'Content-Type': 'application/json' } : undefined,
++    body: body ? JSON.stringify(body) : undefined,
++  });
++  let json = null;
++  try { json = await res.json(); } catch { /* empty */ }
++  return { status: res.status, body: json };
++}
++
++async function newList(name = 'Liste') {
++  return (await call('POST', '/', { name })).body.data.id;
++}
++
++async function addItem(listId, name, category) {
++  const r = await call('POST', `/${listId}/items`, category === undefined ? { name } : { name, category });
++  assert.equal(r.status, 201, JSON.stringify(r.body));
++  return r.body.data;
++}
++
++const suggest = (listId, q) => call('GET', `/suggestions?q=${encodeURIComponent(q)}&list_id=${listId}`);
++const names = (r) => r.body.data.map((s) => s.name);
++
++test('suggestions survive "clear checked"', async () => {
++  const list = await newList();
++  const item = await addItem(list, 'Bananen', 'Obst & Gemüse');
++  await call('PATCH', `/items/${item.id}`, { is_checked: true });
++  assert.equal((await call('DELETE', `/${list}/items/checked`)).status, 200);
++  assert.deepEqual((await call('GET', '/suggestions?q=Bananen')).body.data, [], 'upstream forgets it');
++
++  const r = await suggest(list, 'Ban');
++  assert.equal(r.status, 200);
++  assert.equal(r.body.list_memory, true);
++  assert.deepEqual(r.body.data, [{ name: 'Bananen', category: 'Obst & Gemüse', quantity: null }]);
++});
++
++test('suggestions are per list', async () => {
++  const a = await newList('A');
++  const b = await newList('B');
++  await addItem(a, 'Zwiebeln', 'Obst & Gemüse');
++  assert.deepEqual(names(await suggest(a, 'Zwi')), ['Zwiebeln']);
++  assert.deepEqual(names(await suggest(b, 'Zwi')), []);
++});
++
++test('ranking: exact name, then names starting with it, then names containing it; by use count', async () => {
++  const list = await newList();
++  await addItem(list, 'Eis');
++  await addItem(list, 'Ei');
++  for (let i = 0; i < 3; i++) await addItem(list, 'Eier');
++  for (let i = 0; i < 5; i++) await addItem(list, 'Reis');
++  assert.deepEqual(names(await suggest(list, 'ei')), ['Ei', 'Eier', 'Eis', 'Reis']);
++
++  const one = names(await suggest(list, 'e'));
++  assert.equal(one[0], 'Eier', 'the most used of the names starting with it');
++  assert.ok(!one.includes('Reis'), 'one letter only finds names that start with it');
++});
++
++test('spellings that differ in case, umlaut form or spaces are one suggestion with the newest spelling', async () => {
++  const list = await newList();
++  await addItem(list, 'Äpfel', 'Obst & Gemüse');
++  await addItem(list, 'äpfel');
++  const r = await suggest(list, 'A\u0308PF');
++  assert.deepEqual(r.body.data, [{ name: 'äpfel', category: 'Obst & Gemüse', quantity: null }]);
++});
++
++test('% and _ in the query are plain characters', async () => {
++  const list = await newList();
++  await addItem(list, '100% Saft');
++  await addItem(list, 'Brot');
++  assert.deepEqual(names(await suggest(list, '0%')), ['100% Saft']);
++  assert.deepEqual(names(await suggest(list, '%')), []);
++  assert.deepEqual(names(await suggest(list, '_')), []);
++});
++
++test('at most 8 suggestions', async () => {
++  const list = await newList();
++  for (let i = 0; i < 10; i++) await addItem(list, `Sorte ${i}`);
++  assert.equal((await suggest(list, 'Sorte')).body.data.length, 8);
++});
++
++test('a remembered category that no longer exists comes back as one that does', async () => {
++  const list = await newList();
++  const created = await call('POST', '/categories', { name: 'Kühlware' });
++  assert.equal(created.status, 201, JSON.stringify(created.body));
++  const cat = created.body.data;
++  const item = await addItem(list, 'Quark', 'Kühlware');
++  await call('DELETE', `/items/${item.id}`);
++
++  await call('PUT', `/categories/${cat.id}`, { name: 'Kühlregal' });
++  assert.equal((await suggest(list, 'Quark')).body.data[0].category, 'Kühlregal', 'a rename carries over');
++
++  await call('DELETE', `/categories/${cat.id}`);
++  const valid = db.prepare('SELECT name FROM shopping_categories').all().map((c) => c.name);
++  const after = (await suggest(list, 'Quark')).body.data[0].category;
++  assert.ok(valid.includes(after), `${after} must exist`);
++
++  db.prepare("UPDATE fork_shopping_item_memory SET category = 'Gibt es nicht' WHERE list_id = ?").run(list);
++  assert.equal((await suggest(list, 'Quark')).body.data[0].category, 'Sonstiges', 'a dead category comes back as the default');
++});
++
++test('list_id: malformed is a 400, an unknown list a 404, an empty query an empty answer', async () => {
++  for (const bad of ['abc', '0', '-1', '1.5', '1&list_id=2']) {
++    const r = await call('GET', `/suggestions?q=a&list_id=${bad}`);
++    assert.equal(r.status, 400, bad);
++    assert.equal(r.body.code, 400);
++  }
++  const gone = await call('GET', '/suggestions?q=a&list_id=999999');
++  assert.equal(gone.status, 404);
++  assert.equal(gone.body.reason, 'shopping_list_not_found');
++
++  const list = await newList();
++  assert.deepEqual((await call('GET', `/suggestions?q=%20&list_id=${list}`)).body, { data: [], list_memory: true });
++});
++
++test('without list_id the answer is upstream\'s, without list_memory', async () => {
++  const list = await newList();
++  await addItem(list, 'Kekse', 'Sonstiges');
++  const r = await call('GET', '/suggestions?q=Kek');
++  assert.equal(r.status, 200);
++  assert.equal('list_memory' in r.body, false);
++  assert.deepEqual(names(r), ['Kekse']);
++});
++
++test('POST without a category takes the remembered one; a named category wins', async () => {
++  const list = await newList();
++  const first = await addItem(list, 'Butter', 'Milchprodukte');
++  await call('DELETE', `/items/${first.id}`);
++
++  assert.equal((await addItem(list, 'Butter')).category, 'Milchprodukte');
++  assert.equal((await addItem(list, ' BUTTER ')).category, 'Milchprodukte', 'the same name, typed differently');
++  for (const category of [null, '']) {
++    const r = await call('POST', `/${list}/items`, { name: 'Butter', category });
++    assert.equal(r.body.data.category, 'Milchprodukte', JSON.stringify(category));
++  }
++  assert.equal((await addItem(list, 'Butter', 'Backwaren')).category, 'Backwaren');
++  assert.equal((await addItem(list, 'Etwas Neues')).category, 'Sonstiges');
++
++  const other = await newList();
++  assert.equal((await addItem(other, 'Butter')).category, 'Sonstiges', 'another list has its own memory');
++});
++
++test('a POST that the route refuses is still refused', async () => {
++  const list = await newList();
++  const r = await call('POST', `/${list}/items`, { name: '' });
++  assert.equal(r.status, 400);
++  const bad = await call('POST', `/${list}/items`, { name: 'X', category: 'Gibt es nicht' });
++  assert.equal(bad.status, 400);
++});
++
++test('the items of a list carry item_memory: true', async () => {
++  const list = await newList();
++  const r = await call('GET', `/${list}/items`);
++  assert.equal(r.status, 200);
++  assert.equal(r.body.item_memory, true);
++});
++
++test('DELETE /:listId/suggestions forgets every spelling of the name on that list only', async () => {
++  const a = await newList('A');
++  const b = await newList('B');
++  await addItem(a, 'Äpfel', 'Obst & Gemüse');
++  await addItem(a, 'äpfel');
++  await addItem(a, 'Apfelmus');
++  await addItem(b, 'Äpfel');
++
++  const r = await call('DELETE', `/${a}/suggestions?name=${encodeURIComponent('ÄPFEL')}`);
++  assert.equal(r.status, 200);
++  assert.deepEqual(r.body, { data: { removed: 2 } });
++  assert.deepEqual(names(await suggest(a, 'Apf')), ['Apfelmus']);
++  assert.deepEqual(names(await suggest(b, 'Äpf')), ['Äpfel']);
++
++  const again = await call('DELETE', `/${a}/suggestions?name=${encodeURIComponent('Äpfel')}`);
++  assert.deepEqual(again.body, { data: { removed: 0 } }, 'forgetting twice is no error');
++});
++
++test('DELETE /:listId/suggestions refuses what names no item or no list', async () => {
++  const list = await newList();
++  for (const query of ['', '?name=', '?name=%20%20', `?name=${'x'.repeat(201)}`, '?name=a&name=b']) {
++    const r = await call('DELETE', `/${list}/suggestions${query}`);
++    assert.equal(r.status, 400, query);
++    assert.equal(r.body.code, 400);
++  }
++  assert.equal((await call('DELETE', '/abc/suggestions?name=x')).status, 400);
++  const gone = await call('DELETE', '/999999/suggestions?name=x');
++  assert.equal(gone.status, 404);
++  assert.equal(gone.body.reason, 'shopping_list_not_found');
++});
++
++test('the module gate treats the forget route as a shopping write', () => {
++  assert.deepEqual(sessionModuleAccessRequirement('/shopping/5/suggestions', 'DELETE'), { moduleKey: 'shopping', access: 'write' });
++  assert.deepEqual(sessionModuleAccessRequirement('/shopping/suggestions', 'GET'), { moduleKey: 'shopping', access: 'read' });
++});
++
++const memoryRow = (listId, name) => db.prepare(
++  'SELECT category, use_count FROM fork_shopping_item_memory WHERE list_id = ? AND name = ?'
++).get(listId, name);
++
++test('a category picked by hand is remembered, the default too; without the marker the default is not', async () => {
++  const list = await newList();
++  await addItem(list, 'Senf', 'Backwaren');
++  await addItem(list, 'Senf', 'Sonstiges');
++  assert.equal((await addItem(list, 'Senf')).category, 'Backwaren', 'a client that always sends a category');
++
++  const chosen = await call('POST', `/${list}/items`, { name: 'Senf', category: 'Sonstiges', category_chosen: true });
++  assert.equal(chosen.status, 201);
++  assert.equal(chosen.body.data.category, 'Sonstiges');
++  assert.equal((await addItem(list, 'Senf')).category, 'Sonstiges', 'picked by hand in the fork client');
++
++  const marked = await call('POST', `/${list}/items`, { name: 'Senf', category_chosen: true });
++  assert.equal(marked.body.data.category, 'Sonstiges', 'the marker without a category changes nothing');
++});
++
++test('a duplicated list remembers the copied items', async () => {
++  const list = await newList('Vorlage');
++  await addItem(list, 'Tomaten', 'Obst & Gemüse');
++  await addItem(list, 'Nudeln');
++  const r = await call('POST', `/${list}/duplicate`, { name: 'Kopie' });
++  assert.equal(r.status, 201);
++  const copy = r.body.data.id;
++  assert.deepEqual((await suggest(copy, 'To')).body.data, [{ name: 'Tomaten', category: 'Obst & Gemüse', quantity: null }]);
++  assert.equal(memoryRow(copy, 'Nudeln').use_count, 1);
++});
++
++test('an item ticked off and back with a new category counts as used again, in that category', async () => {
++  const list = await newList();
++  const item = await addItem(list, 'Apfel', 'Sonstiges');
++  await call('PATCH', `/items/${item.id}`, { is_checked: true });
++  const back = await call('PATCH', `/items/${item.id}`, { is_checked: false, category: 'Obst & Gemüse' });
++  assert.equal(back.status, 200);
++  assert.deepEqual({ ...memoryRow(list, 'Apfel') }, { category: 'Obst & Gemüse', use_count: 2 });
++});
++
++// Must stay the last case: it breaks the memory of the app connection on purpose.
++test('if the memory cannot be read, suggestions and new items work as upstream\'s', async () => {
++  const list = await newList();
++  await addItem(list, 'Zucker', 'Backwaren');
++  for (const { name } of db.prepare("SELECT name FROM sqlite_temp_master WHERE type = 'trigger'").all()) {
++    db.exec(`DROP TRIGGER temp."${name}"`);
++  }
++  db.exec('DROP TABLE fork_shopping_item_memory');
++
++  const r = await suggest(list, 'Zuc');
++  assert.equal(r.status, 200);
++  assert.equal('list_memory' in r.body, false, 'upstream\'s answer');
++  assert.deepEqual(names(r), ['Zucker']);
++  assert.equal((await addItem(list, 'Zucker')).category, 'Sonstiges');
++});
+diff --git a/test/test-fork-shopping-item-memory-ui.js b/test/test-fork-shopping-item-memory-ui.js
+new file mode 100644
+index 0000000..4ff6d10
+--- /dev/null
++++ b/test/test-fork-shopping-item-memory-ui.js
+@@ -0,0 +1,400 @@
++/**
++ * Fork test (patch 0006): the client side of the per-list item memory -
++ * public/utils/shopping-item-memory.js and its hooks in shopping.js
++ * (loadItems, wireAutocomplete, wireQuickAdd).
++ *
++ * The client follows the memory only when the items response of the list
++ * said `item_memory: true`; without it every path is upstream's, which is
++ * what upstream's own suites (test-shopping-ux.js, test-shopping-ticked-
++ * section.js) keep checking.
++ *
++ * Run: node --loader ./test/test-browser-loader.mjs --test test/test-fork-shopping-item-memory-ui.js
++ */
++import test from 'node:test';
++import assert from 'node:assert/strict';
++
++globalThis.HTMLElement = globalThis.HTMLElement ?? class {};
++globalThis.customElements = globalThis.customElements ?? { define() {}, get() {} };
++
++const { installMiniDom } = await import('./mini-dom.js');
++installMiniDom();
++const toasts = [];
++globalThis.window.yuvomi = { ...globalThis.window.yuvomi, showToast: (text, kind) => { toasts.push([text, kind]); } };
++globalThis.document.getElementById = () => null;
++globalThis.localStorage = (() => {
++  const data = new Map();
++  return {
++    getItem: (k) => (data.has(k) ? data.get(k) : null),
++    setItem: (k, v) => { data.set(k, String(v)); },
++    removeItem: (k) => { data.delete(k); },
++    clear: () => data.clear(),
++  };
++})();
++
++const { __test: shopping } = await import('../public/pages/shopping.js');
++const memory = await import('../public/utils/shopping-item-memory.js');
++
++const CATEGORIES = [
++  { id: 1, name: 'Obst', icon: 'apple', sort_order: 0 },
++  { id: 2, name: 'Milch', icon: 'milk', sort_order: 1 },
++  { id: 3, name: 'Sonstiges', icon: 'tag', sort_order: 2 },
++];
++const LIST = { id: 5, name: 'Wocheneinkauf', item_total: 0, item_checked: 0 };
++const item = (id, name, category, over = {}) => ({
++  id, list_id: 5, name, quantity: null, category, is_checked: 0,
++  price_cents: null, store_id: null, url: null, notes: null, tags: [], sort_order: id, ...over,
++});
++
++function setup({ memoryOn = true } = {}) {
++  shopping.intents.clear();
++  shopping.pendingRemovals.clear();
++  shopping.resetLoadOrderForTest();
++  shopping.resetPlacementHold();
++  shopping.setSettlePauseMsForTest(0);
++  toasts.length = 0;
++  delete globalThis.__locale;
++  globalThis.localStorage.clear();
++  Object.assign(shopping.state, {
++    lists: [{ ...LIST }], activeList: LIST, activeListId: LIST.id, items: [],
++    categories: CATEGORIES, stores: [], currency: 'EUR', currentUserId: 7,
++    listsError: null, itemsError: null, collapsedCategories: new Set(), tickedOpen: false,
++  });
++  shopping.setItemsListForTest(LIST.id);
++  // "Chosen by hand" is module state of shopping.js; a case must not inherit it.
++  shopping.resetQuickAddCategory({ options: [], value: '' });
++  memory.noteItemMemory(LIST.id, memoryOn ? { item_memory: true } : {});
++}
++
++/** Records every request; the answer per "METHOD path", else { data: null }. */
++async function calls(fn, answers = {}) {
++  const log = [];
++  const before = globalThis.__apiStub;
++  const record = (method) => async (path, body) => {
++    log.push({ method, path, body });
++    const fixed = answers[`${method} ${path}`];
++    const answer = typeof fixed === 'function' ? fixed(body) : fixed;
++    if (answer instanceof Error) throw answer;
++    return answer ?? { data: null };
++  };
++  globalThis.__apiStub = {
++    get: record('GET'), post: record('POST'), put: record('PUT'), patch: record('PATCH'), delete: record('DELETE'),
++  };
++  try {
++    await fn();
++  } finally {
++    globalThis.__apiStub = before;
++  }
++  return log;
++}
++const paths = (log) => log.map((c) => `${c.method} ${c.path}`);
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++
++const unescapeHtml = (s) => s.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
++
++/**
++ * The dropdown as rows the way a browser would hand them out: each rendered
++ * `.autocomplete-item` becomes a row object (dataset, listeners, remove), and
++ * its forget button an object whose closest() is that row.
++ */
++function fakeDropdown() {
++  const rows = [];
++  let html = '';
++  return {
++    hidden: true,
++    rows,
++    get html() { return html; },
++    replaceChildren() { html = ''; rows.length = 0; },
++    insertAdjacentHTML(_pos, markup) {
++      html += markup;
++      for (const part of markup.split('<div class="autocomplete-item"').slice(1)) {
++        const attr = (name) => unescapeHtml(part.match(new RegExp(`data-${name}="([^"]*)"`))?.[1] ?? '');
++        const row = {
++          dataset: { name: attr('name'), category: attr('category'), quantity: attr('quantity') },
++          listeners: {},
++          removed: false,
++          classes: new Set(),
++          addEventListener(type, fn) { this.listeners[type] = fn; },
++          remove() { this.removed = true; },
++        };
++        row.classList = {
++          toggle: (name, force) => ((force ?? !row.classes.has(name)) ? row.classes.add(name) : row.classes.delete(name)),
++          remove: (name) => row.classes.delete(name),
++          contains: (name) => row.classes.has(name),
++        };
++        row.forget = /class="autocomplete-item__forget"/.test(part)
++          ? { listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; }, closest: () => row }
++          : null;
++        rows.push(row);
++      }
++    },
++    querySelectorAll(sel) {
++      const live = rows.filter((r) => !r.removed);
++      if (sel === '.autocomplete-item') return live;
++      if (sel === '.autocomplete-item__forget') return live.map((r) => r.forget).filter(Boolean);
++      return [];
++    },
++    querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; },
++  };
++}
++
++/** The quick-add form with its dropdown, wired the way the page wires it. */
++function form({ cat = 'Sonstiges' } = {}) {
++  const inputListeners = {};
++  const formListeners = {};
++  const catListeners = {};
++  const name = {
++    value: '', focus() {}, classList: { add() {}, remove() {} },
++    addEventListener(type, fn) { inputListeners[type] = fn; },
++  };
++  const qty = { value: '' };
++  const catSelect = {
++    value: cat, options: CATEGORIES.map((c) => ({ value: c.name })),
++    addEventListener(type, fn) { catListeners[type] = fn; },
++  };
++  const dropdown = fakeDropdown();
++  const formEl = { addEventListener(type, fn) { (formListeners[type] ??= []).push(fn); }, querySelector: () => null };
++  const els = {
++    '#quick-add-form': formEl, '#item-name-input': name, '#item-qty-input': qty,
++    '#item-cat-select': catSelect, '#autocomplete-dropdown': dropdown,
++  };
++  const container = { querySelector: (sel) => els[sel] ?? null, querySelectorAll: () => [], isConnected: true };
++  shopping.wireQuickAdd(container);
++  shopping.wireAutocomplete(container);
++  return {
++    name, qty, catSelect, dropdown,
++    /** Type into the name field and let the debounced request go out. */
++    async type(value) { name.value = value; inputListeners.input(); await sleep(260); },
++    key(key, extra = {}) { inputListeners.keydown({ key, preventDefault() {}, ...extra }); },
++    submit: () => Promise.all((formListeners.submit ?? []).map((fn) => fn({ preventDefault() {} }))),
++    chooseCategory(value) { catSelect.value = value; catListeners.change?.(); },
++  };
++}
++
++const KAROTTEN = { name: 'Karotten', category: 'Obst', quantity: null };
++const KARTOFFELN = { name: 'Kartoffeln', category: 'Sonstiges', quantity: '2 kg' };
++
++test('off until an items response says item_memory: upstream request, rows and POST body', async () => {
++  setup({ memoryOn: false });
++  assert.equal(memory.itemMemoryOn(LIST.id), false);
++  const f = form();
++  const log = await calls(() => f.type('kar'), {
++    'GET /shopping/suggestions?q=kar': { data: [KAROTTEN] },
++  });
++  assert.deepEqual(paths(log), ['GET /shopping/suggestions?q=kar']);
++  assert.match(f.dropdown.html, /data-name="Karotten"/);
++  assert.doesNotMatch(f.dropdown.html, /autocomplete-item__forget|autocomplete-item__category/);
++
++  f.name.value = 'Butter';
++  const post = await calls(() => f.submit(), { 'POST /shopping/5/items': { data: item(9, 'Butter', 'Sonstiges') } });
++  assert.deepEqual(post[0].body, { name: 'Butter', quantity: null, category: 'Sonstiges' });
++});
++
++test('loadItems takes the flag from the items response of that list', async () => {
++  setup({ memoryOn: false });
++  const answer = (extra) => ({
++    getWithSource: async () => ({ data: { data: [], list: LIST, categories: CATEGORIES, version: 1, ...extra }, fromCache: false }),
++  });
++  globalThis.__apiStub = answer({ item_memory: true });
++  await shopping.loadItems(LIST.id);
++  assert.equal(memory.itemMemoryOn(LIST.id), true);
++  assert.equal(memory.itemMemoryOn(6), false, 'another list knows nothing yet');
++
++  globalThis.__apiStub = answer({});
++  await shopping.loadItems(LIST.id);
++  assert.equal(memory.itemMemoryOn(LIST.id), false, 'a server without the memory turns it off again');
++  delete globalThis.__apiStub;
++});
++
++test('on: the request names the list; rows show the category and a forget button; names are escaped', async () => {
++  setup();
++  const f = form();
++  const log = await calls(() => f.type('kar'), {
++    'GET /shopping/suggestions?q=kar&list_id=5': {
++      data: [{ name: 'Karotten <b>', category: 'Obst', quantity: null }, KARTOFFELN], list_memory: true,
++    },
++  });
++  assert.deepEqual(paths(log), ['GET /shopping/suggestions?q=kar&list_id=5']);
++  const [first, second] = f.dropdown.html.split('<div class="autocomplete-item"').slice(1);
++  assert.match(first, /<span class="autocomplete-item__category">Obst<\/span>/);
++  assert.match(first, /<button type="button" class="autocomplete-item__forget" aria-label="„Karotten &lt;b&gt;“ aus den Vorschlägen entfernen"/);
++  assert.doesNotMatch(first, /<b>/, 'the name is markup-escaped');
++  assert.match(second, /autocomplete-item__category">Sonstiges</);
++  assert.equal(f.dropdown.rows[0].dataset.name, 'Karotten <b>');
++});
++
++test('the forget button speaks English in an English UI', async () => {
++  setup();
++  globalThis.__locale = 'en-GB';
++  const f = form();
++  await calls(() => f.type('kar'), {
++    'GET /shopping/suggestions?q=kar&list_id=5': { data: [KAROTTEN], list_memory: true },
++  });
++  assert.match(f.dropdown.html, /aria-label="Remove “Karotten” from suggestions"/);
++});
++
++test('an answer without list_memory gets upstream rows even while on', async () => {
++  setup();
++  const f = form();
++  await calls(() => f.type('kar'), { 'GET /shopping/suggestions?q=kar&list_id=5': { data: [KAROTTEN] } });
++  assert.doesNotMatch(f.dropdown.html, /autocomplete-item__forget/);
++});
++
++test('forget: the name goes on the server, the row leaves the dropdown, nothing is picked', async () => {
++  setup();
++  const f = form();
++  await calls(() => f.type('kar'), {
++    'GET /shopping/suggestions?q=kar&list_id=5': { data: [{ name: 'Äpfel rot', category: 'Obst', quantity: null }, KARTOFFELN], list_memory: true },
++  });
++  const [apfel, kartoffeln] = f.dropdown.rows;
++  const evt = { preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; } };
++  const log = await calls(() => apfel.forget.listeners.mousedown(evt), {
++    'DELETE /shopping/5/suggestions?name=%C3%84pfel%20rot': { data: { removed: 1 } },
++  });
++  assert.deepEqual(paths(log), ['DELETE /shopping/5/suggestions?name=%C3%84pfel%20rot']);
++  assert.ok(evt.prevented, 'the field keeps the focus');
++  assert.ok(evt.stopped, 'the row underneath does not take the click as a pick');
++  assert.equal(apfel.removed, true);
++  assert.equal(f.name.value, 'kar', 'nothing was picked');
++  assert.equal(f.dropdown.hidden, false, 'Kartoffeln is still offered');
++
++  await calls(() => kartoffeln.forget.listeners.mousedown(evt), {
++    'DELETE /shopping/5/suggestions?name=Kartoffeln': { data: { removed: 1 } },
++  });
++  assert.equal(f.dropdown.hidden, true, 'an empty dropdown closes');
++});
++
++test('a forget the server refuses keeps the row and says so', async () => {
++  setup();
++  const f = form();
++  await calls(() => f.type('kar'), {
++    'GET /shopping/suggestions?q=kar&list_id=5': { data: [KAROTTEN], list_memory: true },
++  });
++  const evt = { preventDefault() {}, stopPropagation() {} };
++  await calls(() => f.dropdown.rows[0].forget.listeners.mousedown(evt), {
++    'DELETE /shopping/5/suggestions?name=Karotten': Object.assign(new Error('nope'), { status: 500 }),
++  });
++  assert.equal(f.dropdown.rows[0].removed, false);
++  assert.deepEqual(toasts, [['„Karotten“ konnte nicht aus den Vorschlägen entfernt werden.', 'danger']]);
++});
++
++test('Shift+Delete forgets the highlighted row and clears the highlight', async () => {
++  setup();
++  const f = form();
++  await calls(() => f.type('kar'), {
++    'GET /shopping/suggestions?q=kar&list_id=5': { data: [KAROTTEN, KARTOFFELN], list_memory: true },
++  });
++  const log = await calls(async () => {
++    f.key('ArrowDown');
++    f.key('Delete', { shiftKey: true });
++    await sleep(0);
++  }, { 'DELETE /shopping/5/suggestions?name=Karotten': { data: { removed: 1 } } });
++  assert.deepEqual(paths(log), ['DELETE /shopping/5/suggestions?name=Karotten']);
++  assert.equal(f.dropdown.rows[0].removed, true);
++
++  f.key('Enter');
++  assert.equal(f.name.value, 'kar', 'Enter after the forget picks nothing');
++  f.key('Delete');
++  assert.equal(f.dropdown.rows[1].removed, false, 'Delete without Shift edits the field');
++});
++
++test('an exact match shows its category in the form; a lost match puts the default back', async () => {
++  setup();
++  const f = form();
++  await calls(() => f.type('karotten'), {
++    'GET /shopping/suggestions?q=karotten&list_id=5': { data: [KAROTTEN], list_memory: true },
++  });
++  assert.equal(f.catSelect.value, 'Obst');
++
++  await calls(() => f.type('karottenkuchen'), {
++    'GET /shopping/suggestions?q=karottenkuchen&list_id=5': { data: [], list_memory: true },
++  });
++  assert.equal(f.catSelect.value, 'Sonstiges');
++});
++
++test('a category chosen by hand is never overwritten by a match', async () => {
++  setup();
++  const f = form();
++  f.chooseCategory('Milch');
++  await calls(() => f.type('karotten'), {
++    'GET /shopping/suggestions?q=karotten&list_id=5': { data: [KAROTTEN], list_memory: true },
++  });
++  assert.equal(f.catSelect.value, 'Milch');
++});
++
++test('quick add leaves the category to the server unless it was chosen by hand', async () => {
++  setup();
++  const f = form();
++  f.name.value = 'Butter';
++  const first = await calls(() => f.submit(), { 'POST /shopping/5/items': { data: item(9, 'Butter', 'Milch') } });
++  assert.deepEqual(first[0].body, { name: 'Butter', quantity: null }, 'the server knows the category of Butter');
++
++  f.name.value = 'Butter';
++  f.chooseCategory('Sonstiges');
++  const second = await calls(() => f.submit(), { 'POST /shopping/5/items': { data: item(10, 'Butter', 'Sonstiges') } });
++  assert.deepEqual(second[0].body, { name: 'Butter', quantity: null, category: 'Sonstiges', category_chosen: true },
++    'a category picked by hand is marked, so the server remembers it - even the default one');
++});
++
++test('after a picked suggestion, typing a name the list does not know puts the default back', async () => {
++  setup();
++  const f = form();
++  await calls(() => f.type('kar'), {
++    'GET /shopping/suggestions?q=kar&list_id=5': { data: [KAROTTEN], list_memory: true },
++  });
++  f.dropdown.rows[0].listeners.mousedown({ preventDefault() {} });
++  assert.equal(f.name.value, 'Karotten');
++  assert.equal(f.catSelect.value, 'Obst');
++
++  await calls(() => f.type('Karottensaft'), {
++    'GET /shopping/suggestions?q=Karottensaft&list_id=5': { data: [], list_memory: true },
++  });
++  assert.equal(f.catSelect.value, 'Sonstiges', 'the form shows what the server will do with the name');
++});
++
++test('forgetting the name that filled in the category puts the default back', async () => {
++  setup();
++  const f = form();
++  await calls(() => f.type('karotten'), {
++    'GET /shopping/suggestions?q=karotten&list_id=5': { data: [KAROTTEN], list_memory: true },
++  });
++  assert.equal(f.catSelect.value, 'Obst');
++  await calls(() => f.dropdown.rows[0].forget.listeners.mousedown({ preventDefault() {}, stopPropagation() {} }), {
++    'DELETE /shopping/5/suggestions?name=Karotten': { data: { removed: 1 } },
++  });
++  assert.equal(f.catSelect.value, 'Sonstiges');
++});
++
++test('forgetting another name keeps a category chosen by hand', async () => {
++  setup();
++  const f = form();
++  await calls(() => f.type('karotten'), {
++    'GET /shopping/suggestions?q=karotten&list_id=5': { data: [KAROTTEN, KARTOFFELN], list_memory: true },
++  });
++  f.chooseCategory('Milch');
++  await calls(() => f.dropdown.rows[0].forget.listeners.mousedown({ preventDefault() {}, stopPropagation() {} }), {
++    'DELETE /shopping/5/suggestions?name=Karotten': { data: { removed: 1 } },
++  });
++  assert.equal(f.catSelect.value, 'Milch');
++});
++
++test('a forget by mouse clears the keyboard highlight, so Enter picks nothing that looks picked', async () => {
++  setup();
++  const f = form();
++  await calls(() => f.type('kar'), {
++    'GET /shopping/suggestions?q=kar&list_id=5': { data: [KAROTTEN, KARTOFFELN], list_memory: true },
++  });
++  f.key('ArrowDown');
++  assert.ok(f.dropdown.rows[0].classList.contains('autocomplete-item--active'));
++  await calls(() => f.dropdown.rows[1].forget.listeners.mousedown({ preventDefault() {}, stopPropagation() {} }), {
++    'DELETE /shopping/5/suggestions?name=Kartoffeln': { data: { removed: 1 } },
++  });
++  assert.equal(f.dropdown.rows[0].classList.contains('autocomplete-item--active'), false);
++  f.key('Enter');
++  assert.equal(f.name.value, 'kar');
++});
++
++test('nameKey is the server\'s rule', () => {
++  assert.equal(memory.nameKey(' Äpfel  rot '), 'äpfel rot');
++  assert.equal(memory.nameKey('A\u0308PFEL ROT'), 'äpfel rot');
++  assert.equal(memory.nameKey(undefined), '');
++});
+diff --git a/test/test-fork-shopping-item-memory.js b/test/test-fork-shopping-item-memory.js
+new file mode 100644
+index 0000000..d8f9296
+--- /dev/null
++++ b/test/test-fork-shopping-item-memory.js
+@@ -0,0 +1,371 @@
++/**
++ * Fork test (patch 0006): the per-list shopping item memory - its table, the
++ * TEMP triggers that feed it, and the install that db.js runs after the
++ * migrations (server/services/shopping-item-memory.ts).
++ *
++ * The memory must outlive the items: upstream deletes item rows on "clear
++ * checked" and single deletes, which is why its suggestions forget. Every
++ * case writes with plain SQL, the way any writer of the app does, so the
++ * triggers - not a route - are what is under test.
++ *
++ * Run (native deps, so inside the app image):
++ *   node --test test/test-fork-shopping-item-memory.js
++ */
++
++process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-secret';
++process.env.DB_PATH = ':memory:';
++delete process.env.SHOPPING_ITEM_MEMORY;
++
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdtempSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import path from 'node:path';
++
++const dbmod = await import('../server/db.js');
++const { default: Database } = await import('../server/utils/sqlite-driver.js');
++const memory = await import('../server/services/shopping-item-memory.ts');
++
++test.afterEach(() => { delete process.env.SHOPPING_ITEM_MEMORY; });
++
++/** A migrated database on its own connection, like the one db.js opens. */
++function freshDb(file = ':memory:') {
++  const d = new Database(file);
++  d.pragma('foreign_keys = ON');
++  dbmod.migrate(d);
++  return d;
++}
++
++function seed(d) {
++  const user = Number(d.prepare(
++    "INSERT INTO users (username, display_name, password_hash, role) VALUES (?, 'U', 'x', 'admin')"
++  ).run(`u${Math.random()}`).lastInsertRowid);
++  return (name) => Number(d.prepare('INSERT INTO shopping_lists (name, created_by) VALUES (?, ?)').run(name, user).lastInsertRowid);
++}
++
++function add(d, listId, name, category = 'Sonstiges', quantity = null) {
++  return Number(d.prepare('INSERT INTO shopping_items (list_id, name, category, quantity) VALUES (?, ?, ?, ?)')
++    .run(listId, name, category, quantity).lastInsertRowid);
++}
++
++function rows(d, listId) {
++  return d.prepare(`
++    SELECT name, category, quantity, use_count FROM fork_shopping_item_memory
++    WHERE list_id = ? ORDER BY name
++  `).all(listId).map((r) => ({ ...r }));
++}
++
++const TRIGGERS = [
++  'fork_item_memory_category_deleted',
++  'fork_item_memory_category_renamed',
++  'fork_item_memory_item_added',
++  'fork_item_memory_item_category',
++  'fork_item_memory_item_landed',
++  'fork_item_memory_item_quantity',
++  'fork_item_memory_list_deleted',
++];
++
++test('the database of a fresh install has the categories the cases rely on', () => {
++  const d = freshDb();
++  const names = d.prepare('SELECT name FROM shopping_categories').all().map((r) => r.name);
++  for (const name of ['Sonstiges', 'Milchprodukte', 'Backwaren']) assert.ok(names.includes(name), name);
++});
++
++test('records an inserted item and keeps it after the item is deleted', () => {
++  const d = freshDb();
++  assert.equal(memory.installItemMemory(d), true);
++  const L = seed(d)('A');
++  const id = add(d, L, 'Butter', 'Milchprodukte', '250 g');
++  const expected = [{ name: 'Butter', category: 'Milchprodukte', quantity: '250 g', use_count: 1 }];
++  assert.deepEqual(rows(d, L), expected);
++
++  d.prepare('DELETE FROM shopping_items WHERE id = ?').run(id);
++  assert.deepEqual(rows(d, L), expected, 'clearing the list must not clear the memory');
++});
++
++test('stores the trimmed name and skips a name that is empty after trimming', () => {
++  const d = freshDb();
++  memory.installItemMemory(d);
++  const L = seed(d)('A');
++  add(d, L, '  Brot ', 'Backwaren');
++  add(d, L, '   ');
++  assert.deepEqual(rows(d, L).map((r) => r.name), ['Brot']);
++});
++
++test('counts each time a name lands on the list again, not when it is ticked', () => {
++  const d = freshDb();
++  memory.installItemMemory(d);
++  const L = seed(d)('A');
++  add(d, L, 'Milch', 'Milchprodukte');
++  const id = add(d, L, 'Milch', 'Milchprodukte');
++  assert.equal(rows(d, L)[0].use_count, 2);
++
++  d.prepare('UPDATE shopping_items SET is_checked = 1 WHERE id = ?').run(id);
++  assert.equal(rows(d, L)[0].use_count, 2, 'ticking off is no new use');
++  d.prepare('UPDATE shopping_items SET is_checked = 0 WHERE id = ?').run(id);
++  assert.equal(rows(d, L)[0].use_count, 3, 'un-ticking puts the item on the list again');
++});
++
++test('keeps lists apart and forgets a deleted list', () => {
++  const d = freshDb();
++  memory.installItemMemory(d);
++  const list = seed(d);
++  const A = list('A');
++  const B = list('B');
++  add(d, A, 'Eier', 'Sonstiges');
++  add(d, B, 'Eier', 'Milchprodukte');
++  assert.equal(rows(d, A)[0].category, 'Sonstiges');
++  assert.equal(rows(d, B)[0].category, 'Milchprodukte');
++
++  d.prepare('DELETE FROM shopping_lists WHERE id = ?').run(B);
++  assert.deepEqual(rows(d, B), []);
++  assert.equal(rows(d, A).length, 1);
++});
++
++test('moving an item records it on the target list and keeps it on the old one', () => {
++  const d = freshDb();
++  memory.installItemMemory(d);
++  const list = seed(d);
++  const A = list('A');
++  const B = list('B');
++  const id = add(d, A, 'Kaffee', 'Getränke');
++  d.prepare('UPDATE shopping_items SET list_id = ? WHERE id = ?').run(B, id);
++  assert.deepEqual(rows(d, B), [{ name: 'Kaffee', category: 'Getränke', quantity: null, use_count: 1 }]);
++  assert.equal(rows(d, A).length, 1);
++});
++
++test('a renamed item is remembered under its new name too', () => {
++  const d = freshDb();
++  memory.installItemMemory(d);
++  const L = seed(d)('A');
++  const id = add(d, L, 'Buter', 'Milchprodukte');
++  d.prepare("UPDATE shopping_items SET name = 'Butter' WHERE id = ?").run(id);
++  assert.deepEqual(rows(d, L).map((r) => r.name), ['Buter', 'Butter']);
++  assert.equal(rows(d, L)[1].category, 'Milchprodukte');
++});
++
++test('the default category does not overwrite a remembered one, an explicit edit does', () => {
++  const d = freshDb();
++  memory.installItemMemory(d);
++  const L = seed(d)('A');
++  add(d, L, 'Butter', 'Milchprodukte');
++  const id = add(d, L, 'Butter', 'Sonstiges');
++  assert.equal(rows(d, L)[0].category, 'Milchprodukte', 'an import or API call without a category is no statement');
++  assert.equal(rows(d, L)[0].use_count, 2);
++
++  d.prepare("UPDATE shopping_items SET category = 'Backwaren' WHERE id = ?").run(id);
++  assert.equal(rows(d, L)[0].category, 'Backwaren');
++  d.prepare("UPDATE shopping_items SET category = 'Sonstiges' WHERE id = ?").run(id);
++  assert.equal(rows(d, L)[0].category, 'Sonstiges', 'filing it under Sonstiges by hand is a statement');
++});
++
++test('a quantity edit updates the remembered quantity', () => {
++  const d = freshDb();
++  memory.installItemMemory(d);
++  const L = seed(d)('A');
++  const id = add(d, L, 'Mehl', 'Sonstiges', '1 kg');
++  d.prepare("UPDATE shopping_items SET quantity = '2 kg' WHERE id = ?").run(id);
++  assert.equal(rows(d, L)[0].quantity, '2 kg');
++});
++
++test('follows category renames and deletions like the items do', () => {
++  const d = freshDb();
++  memory.installItemMemory(d);
++  const L = seed(d)('A');
++  const id = add(d, L, 'Joghurt', 'Milchprodukte');
++  d.prepare('DELETE FROM shopping_items WHERE id = ?').run(id);
++
++  d.prepare("UPDATE shopping_categories SET name = 'Kühlregal' WHERE name = 'Milchprodukte'").run();
++  assert.equal(rows(d, L)[0].category, 'Kühlregal');
++
++  d.prepare("DELETE FROM shopping_categories WHERE name = 'Kühlregal'").run();
++  const first = d.prepare('SELECT name FROM shopping_categories ORDER BY sort_order ASC, id ASC LIMIT 1').get().name;
++  assert.equal(rows(d, L)[0].category, first, 'upstream moves the items of a deleted category to the first one');
++});
++
++test('backfills the items that exist at the first install, with the newest category', () => {
++  const d = freshDb();
++  const L = seed(d)('A');
++  const stamp = (name, category, at) => d.prepare(
++    'INSERT INTO shopping_items (list_id, name, category, created_at) VALUES (?, ?, ?, ?)'
++  ).run(L, name, category, at);
++  stamp('Milch', 'Sonstiges', '2026-01-01T10:00:00Z');
++  stamp('Milch', 'Milchprodukte', '2026-02-01T10:00:00Z');
++  stamp('Brot', 'Backwaren', '2026-01-15T10:00:00Z');
++
++  assert.equal(memory.installItemMemory(d), true);
++  assert.deepEqual(rows(d, L), [
++    { name: 'Brot', category: 'Backwaren', quantity: null, use_count: 1 },
++    { name: 'Milch', category: 'Milchprodukte', quantity: null, use_count: 2 },
++  ]);
++  const last = d.prepare("SELECT last_used FROM fork_shopping_item_memory WHERE name = 'Milch'").get().last_used;
++  assert.equal(last, '2026-02-01T10:00:00Z');
++
++  assert.equal(memory.installItemMemory(d), true);
++  assert.equal(rows(d, L)[1].use_count, 2, 'a second install on the same connection changes nothing');
++});
++
++test('a restart backfills nothing twice and still records', () => {
++  const dir = mkdtempSync(path.join(tmpdir(), 'fork-memory-'));
++  try {
++    const file = path.join(dir, 'x.db');
++    const first = freshDb(file);
++    const L = seed(first)('A');
++    add(first, L, 'Salz');
++    memory.installItemMemory(first);
++    first.close();
++
++    const second = new Database(file);
++    second.pragma('foreign_keys = ON');
++    assert.equal(memory.installItemMemory(second), true);
++    assert.equal(rows(second, L)[0].use_count, 1, 'the table existed, so no second backfill');
++    add(second, L, 'Salz');
++    assert.equal(rows(second, L)[0].use_count, 2, 'the new connection got its own triggers');
++    second.close();
++  } finally {
++    rmSync(dir, { recursive: true, force: true });
++  }
++});
++
++test('leaves no trigger in the database file, only on the connection', () => {
++  const d = freshDb();
++  memory.installItemMemory(d);
++  const inFile = d.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'fork_item_memory%'").get().n;
++  assert.equal(inFile, 0);
++  const onConnection = d.prepare("SELECT name FROM sqlite_temp_master WHERE type = 'trigger' ORDER BY name").all().map((r) => r.name);
++  assert.deepEqual(onConnection, TRIGGERS);
++});
++
++test('the app connection that db.js opened has the memory installed', () => {
++  const app = dbmod.get();
++  const onConnection = app.prepare("SELECT name FROM sqlite_temp_master WHERE type = 'trigger' ORDER BY name").all().map((r) => r.name);
++  assert.deepEqual(onConnection, TRIGGERS, 'init() installs the memory');
++  assert.equal(memory.itemMemoryActive(app), true);
++});
++
++test('the memory is active only on a connection it was installed on', () => {
++  const d = freshDb();
++  assert.equal(memory.itemMemoryActive(d), false, 'no install on demand');
++  assert.equal(d.prepare("SELECT count(*) AS n FROM sqlite_temp_master WHERE type = 'trigger'").get().n, 0);
++});
++
++test('an insert without a category (the column default) keeps the remembered category', () => {
++  const d = freshDb();
++  memory.installItemMemory(d);
++  const L = seed(d)('A');
++  add(d, L, 'Butter', 'Milchprodukte');
++  d.prepare('INSERT INTO shopping_items (list_id, name) VALUES (?, ?)').run(L, 'Butter');
++  assert.deepEqual(rows(d, L), [{ name: 'Butter', category: 'Milchprodukte', quantity: null, use_count: 2 }]);
++});
++
++test('a category that no longer exists does not overwrite a remembered one', () => {
++  const d = freshDb();
++  memory.installItemMemory(d);
++  const L = seed(d)('A');
++  add(d, L, 'Butter', 'Milchprodukte');
++  const id = add(d, L, 'Butter', 'Gibt es nicht');
++  assert.equal(rows(d, L)[0].category, 'Milchprodukte', 'a sync that writes a gone name');
++  d.prepare("UPDATE shopping_items SET category = 'Gibt es auch nicht' WHERE id = ?").run(id);
++  assert.equal(rows(d, L)[0].category, 'Milchprodukte', 'an edit to a gone name');
++});
++
++test('a category edit updates a remembered name but never brings a forgotten one back', () => {
++  const d = freshDb();
++  memory.installItemMemory(d);
++  const L = seed(d)('A');
++  const id = add(d, L, 'Joghurt', 'Milchprodukte');
++  memory.forgetFromMemory(d, L, 'joghurt');
++  d.prepare("UPDATE shopping_items SET category = 'Backwaren' WHERE id = ?").run(id);
++  assert.deepEqual(rows(d, L), [], 'an edit is no landing');
++  d.prepare("UPDATE shopping_items SET category = 'Kühlregal' WHERE category = 'Backwaren'").run();
++  assert.deepEqual(rows(d, L), [], 'upstream renames a category by updating its items');
++});
++
++test('the first install takes the newest category that is neither the default nor gone', () => {
++  const d = freshDb();
++  const L = seed(d)('A');
++  const stamp = (name, category, at) => d.prepare(
++    'INSERT INTO shopping_items (list_id, name, category, created_at) VALUES (?, ?, ?, ?)'
++  ).run(L, name, category, at);
++  stamp('Milch', 'Milchprodukte', '2026-01-01T10:00:00Z');
++  stamp('Milch', 'Sonstiges', '2026-02-01T10:00:00Z');
++  stamp('Brot', 'Backwaren', '2026-01-01T10:00:00Z');
++  stamp('Brot', 'Alte Kategorie', '2026-02-01T10:00:00Z');
++  stamp('Salz', 'Sonstiges', '2026-01-01T10:00:00Z');
++  memory.installItemMemory(d);
++  assert.deepEqual(rows(d, L).map((r) => [r.name, r.category]), [
++    ['Brot', 'Backwaren'], ['Milch', 'Milchprodukte'], ['Salz', 'Sonstiges'],
++  ]);
++});
++
++test('a schema the triggers do not fit leaves the memory off and item writes working', () => {
++  const dir = mkdtempSync(path.join(tmpdir(), 'fork-memory-'));
++  try {
++    const file = path.join(dir, 'x.db');
++    const first = freshDb(file);
++    const L = seed(first)('A');
++    add(first, L, 'Salz');
++    assert.equal(memory.installItemMemory(first), true);
++    first.close();
++
++    // An upstream migration the triggers do not know: a column they read is renamed.
++    const second = new Database(file);
++    second.pragma('foreign_keys = ON');
++    second.exec('ALTER TABLE shopping_categories RENAME COLUMN sort_order TO position');
++    assert.equal(memory.installItemMemory(second), false);
++    assert.equal(memory.itemMemoryActive(second), false);
++    assert.equal(second.prepare("SELECT count(*) AS n FROM sqlite_temp_master WHERE type = 'trigger'").get().n, 0);
++    const id = add(second, L, 'Pfeffer');
++    second.prepare("UPDATE shopping_items SET category = 'Backwaren', is_checked = 1 WHERE id = ?").run(id);
++    second.prepare('DELETE FROM shopping_lists WHERE id = ?').run(L);
++    second.close();
++  } finally {
++    rmSync(dir, { recursive: true, force: true });
++  }
++});
++
++test('a failed first install leaves neither table nor triggers', () => {
++  const d = freshDb();
++  d.exec('ALTER TABLE shopping_items RENAME COLUMN quantity TO amount');
++  assert.equal(memory.installItemMemory(d), false);
++  assert.equal(d.prepare("SELECT 1 FROM sqlite_master WHERE name = 'fork_shopping_item_memory'").get(), undefined);
++  assert.equal(d.prepare("SELECT count(*) AS n FROM sqlite_temp_master WHERE type = 'trigger'").get().n, 0);
++  d.prepare('INSERT INTO shopping_items (list_id, name) VALUES (?, ?)').run(seed(d)('A'), 'Pfeffer');
++});
++
++test('a database written by a newer version gets no memory', () => {
++  const d = freshDb();
++  d.prepare("INSERT INTO schema_migrations (version, description) VALUES (999999, 'from a newer version')").run();
++  assert.equal(memory.installItemMemory(d), false);
++  assert.equal(d.prepare("SELECT 1 FROM sqlite_master WHERE name = 'fork_shopping_item_memory'").get(), undefined);
++  assert.equal(d.prepare("SELECT count(*) AS n FROM sqlite_temp_master WHERE type = 'trigger'").get().n, 0);
++});
++
++test('switched off, nothing is installed', () => {
++  process.env.SHOPPING_ITEM_MEMORY = 'off';
++  const d = freshDb();
++  assert.equal(memory.itemMemoryEnabled(), false);
++  assert.equal(memory.installItemMemory(d), false);
++  assert.equal(memory.itemMemoryActive(d), false);
++  const table = d.prepare("SELECT 1 FROM sqlite_master WHERE name = 'fork_shopping_item_memory'").get();
++  assert.equal(table, undefined);
++  assert.equal(d.prepare("SELECT count(*) AS n FROM sqlite_temp_master WHERE type = 'trigger'").get().n, 0);
++});
++
++test('the switch reads false/0/no/off as off and anything else as on', () => {
++  for (const off of ['false', '0', 'no', 'off', ' OFF ']) {
++    process.env.SHOPPING_ITEM_MEMORY = off;
++    assert.equal(memory.itemMemoryEnabled(), false, off);
++  }
++  for (const on of ['', 'true', '1', 'yes', 'on', 'maybe']) {
++    process.env.SHOPPING_ITEM_MEMORY = on;
++    assert.equal(memory.itemMemoryEnabled(), true, on);
++  }
++});
++
++test('nameKey merges case, umlauts and inner spaces', () => {
++  assert.equal(memory.nameKey(' Äpfel  rot '), 'äpfel rot');
++  assert.equal(memory.nameKey('ÄPFEL ROT'), memory.nameKey('äpfel rot'));
++  assert.equal(memory.nameKey('A\u0308pfel'), memory.nameKey('Äpfel'), 'decomposed umlaut');
++  assert.equal(memory.nameKey(null), '');
++});

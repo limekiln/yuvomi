@@ -14,7 +14,7 @@ scheme (e.g. What's Up Docker with `^2\.\d+\.\d+$`) keep working. Only
 ## Patches
 
 0001–0004 change only the Immich photo screensaver; 0005 changes the CalDAV
-calendar sync.
+calendar sync; 0006 adds a per-list item memory to the shopping list.
 
 - `0001-screensaver-next-random-set.patch`: once the screensaver has shown
   every photo of its random set, it loads a new random set instead of
@@ -35,6 +35,30 @@ calendar sync.
   Failures follow upstream's rules for moves within an account (a refused
   delete in the source is retried, an unreachable destination makes the move
   wait, a vanished destination calendar drops it).
+- `0006-shopping-item-memory.patch`: each shopping list remembers every item
+  that was put on it, with the category and quantity it last had, also after
+  the item was cleared or deleted (upstream suggests only items still on some
+  list). Typing in quick add suggests that list's known items, the exact name
+  first, then names starting with the text, then names containing it, each
+  by how often it was used; the category shows next to each suggestion, and
+  × (or Shift+Delete on the highlighted one) forgets a name. A known name
+  that is typed instead of picked gets its remembered category unless one was
+  chosen by hand; a category chosen by hand is remembered for next time. The
+  default category, or one that no longer exists, never overwrites a
+  remembered one when it comes from elsewhere (imports, sync, other clients).
+  Category renames and deletions carry over. The memory is a table of its own
+  outside upstream's migrations, fed by connection-only (TEMP) triggers that
+  check themselves against the schema at startup; if they do not fit (an
+  upstream change to the shopping tables) or the database comes from a newer
+  version, the memory stays off and the shopping list works as upstream's.
+  Upstream's schema history is untouched; going back to the upstream image
+  only leaves an unused table behind. Items added while the memory is off
+  (switch off, upstream image) are remembered once they are added again.
+  Three upstream test suites that read the source rather than run the app
+  differ with this patch whatever the switch says: `test-table-ownership`
+  (the fork table has no owner line in `server/table-owners.ts`),
+  `test-openapi-coverage` and `test-openapi-reasons` (the fork's forget route
+  is not in the OpenAPI document). The fork's CI does not run them.
 
 Settings (server environment, e.g. in `.env`; a container restart applies
 them, invalid values fall back to the default and are logged once):
@@ -45,6 +69,7 @@ them, invalid values fall back to the default and are logged once):
 | `SCREENSAVER_CROSSFADE` | `true` | `false`/`0`/`no`/`off` switches at once instead |
 | `SCREENSAVER_INFINITE` | `true` | `false`/`0`/`no`/`off` cycles the first random set until the screensaver closes (upstream behaviour) |
 | `CALDAV_MOVE_ACROSS_ACCOUNTS` | `true` | `false`/`0`/`no`/`off` allows calendar changes only within an event's own account (upstream behaviour) |
+| `SHOPPING_ITEM_MEMORY` | `true` | `false`/`0`/`no`/`off` turns the item memory off: suggestions, categories and routes as upstream's (an existing table stays, unused) |
 
 Devices that ask for reduced motion get no fade in either case.
 
