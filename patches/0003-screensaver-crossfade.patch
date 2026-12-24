@@ -1,7 +1,7 @@
-From f1bffffe7a7e2f0b3bc591b9f67f4c4545e73529 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 20:47:57 +0100
-Subject: [PATCH 3/3] feat(screensaver): crossfade between photos,
+Subject: [PATCH 3/6] feat(screensaver): crossfade between photos,
  SCREENSAVER_CROSSFADE (default on)
 
 Two stacked images: the next photo loads behind the current one and
@@ -18,7 +18,7 @@ both modes the current photo stays up until the next one has loaded.
  6 files changed, 179 insertions(+), 8 deletions(-)
 
 diff --git a/public/components/photo-screensaver.js b/public/components/photo-screensaver.js
-index 77d8c00..444aee0 100644
+index 89e2f3d6..f8d7061a 100644
 --- a/public/components/photo-screensaver.js
 +++ b/public/components/photo-screensaver.js
 @@ -27,6 +27,11 @@ function slideMs(data) {
@@ -77,7 +77,7 @@ index 77d8c00..444aee0 100644
        // Move the only persistent text so the screensaver itself has no fixed
        // bright pixels that could cause burn-in.
 diff --git a/public/styles/screensaver.css b/public/styles/screensaver.css
-index 535f2df..859cbb8 100644
+index 535f2dfc..859cbb84 100644
 --- a/public/styles/screensaver.css
 +++ b/public/styles/screensaver.css
 @@ -27,6 +27,27 @@
@@ -109,10 +109,10 @@ index 535f2df..859cbb8 100644
    position: absolute;
    margin: 0;
 diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
-index dbc3676..cfc1dd1 100644
+index 313fef75..7e10f179 100644
 --- a/server/routes/screensaver.js
 +++ b/server/routes/screensaver.js
-@@ -46,8 +46,17 @@ function slideSeconds() {
+@@ -49,8 +49,17 @@ function slideSeconds() {
    return SLIDE_SECONDS_DEFAULT;
  }
  
@@ -132,7 +132,7 @@ index dbc3676..cfc1dd1 100644
  
  function cfgSet(key, value) {
 diff --git a/test/test-screensaver-display-route.js b/test/test-screensaver-display-route.js
-index d2c7d69..7a806dd 100644
+index f2c279b4..e39e7aeb 100644
 --- a/test/test-screensaver-display-route.js
 +++ b/test/test-screensaver-display-route.js
 @@ -1,6 +1,7 @@
@@ -144,16 +144,16 @@ index d2c7d69..7a806dd 100644
   *          an invalid value falls back to the default instead of breaking the
   *          screensaver, and the answer of an unconfigured server stays as it
   *          was. Immich is a stub - no request leaves this machine.
-@@ -27,7 +28,7 @@ const server = app.listen(0, '127.0.0.1');
- const baseUrl = await new Promise((r) => server.on('listening', () => r(`http://127.0.0.1:${server.address().port}`)));
- test.after(() => server.close());
+@@ -44,7 +45,7 @@ test.after(() => {
+   immich.close();
+ });
  
 -const ENV_KEYS = ['IMMICH_URL', 'IMMICH_API_KEY', 'IMMICH_SCREENSAVER_ALBUM_ID', 'SCREENSAVER_SLIDE_SECONDS'];
 +const ENV_KEYS = ['IMMICH_URL', 'IMMICH_API_KEY', 'IMMICH_SCREENSAVER_ALBUM_ID', 'SCREENSAVER_SLIDE_SECONDS', 'SCREENSAVER_CROSSFADE'];
  
  /** Runs `fn` with exactly these environment values and a stub Immich. */
  async function withEnv(values, fn) {
-@@ -68,6 +69,7 @@ test('the photo list carries the slide interval, 30 s by default', async () => {
+@@ -76,6 +77,7 @@ test('the photo list carries the slide interval, 30 s by default', async () => {
      assert.equal(r.body.data.enabled, true);
      assert.equal(r.body.data.photos.length, 1);
      assert.equal(r.body.data.slideSeconds, 30);
@@ -161,7 +161,7 @@ index d2c7d69..7a806dd 100644
    });
  });
  
-@@ -91,6 +93,22 @@ test('an invalid interval falls back to 30 s', async () => {
+@@ -99,6 +101,22 @@ test('an invalid interval falls back to 30 s', async () => {
    }
  });
  
@@ -185,7 +185,7 @@ index d2c7d69..7a806dd 100644
    await withEnv({ SCREENSAVER_SLIDE_SECONDS: '45' }, async (immichCalls) => {
      const r = await photos();
 diff --git a/test/test-screensaver-display.js b/test/test-screensaver-display.js
-index 829ec1c..4b77c52 100644
+index 829ec1c4..4b77c522 100644
 --- a/test/test-screensaver-display.js
 +++ b/test/test-screensaver-display.js
 @@ -3,11 +3,15 @@
@@ -304,7 +304,7 @@ index 829ec1c..4b77c52 100644
 +  }
 +});
 diff --git a/test/test-screensaver-refill.js b/test/test-screensaver-refill.js
-index 1da4a40..682653a 100644
+index 1da4a408..682653a5 100644
 --- a/test/test-screensaver-refill.js
 +++ b/test/test-screensaver-refill.js
 @@ -16,13 +16,19 @@ const IDLE_MS = 300_000;
@@ -336,6 +336,3 @@ index 1da4a40..682653a 100644
  const set = (...ids) => ({ data: { enabled: true, photos: ids.map((id) => ({ id })) } });
  const gesture = () => {
    for (const handler of listeners.pointerdown) handler({ preventDefault() {}, stopImmediatePropagation() {} });
--- 
-2.53.0
-

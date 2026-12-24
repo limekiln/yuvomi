@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 16:11:35 +0100
-Subject: [PATCH 5/5] feat(caldav): move a synced event to a calendar of
+Subject: [PATCH 5/6] feat(caldav): move a synced event to a calendar of
  another account (CALDAV_MOVE_ACROSS_ACCOUNTS, default on)
 
 The route accepted a new calendar for a synced event only inside its own
@@ -22,7 +22,7 @@ attendees, alarms and categories survive.
  create mode 100644 test/test-fork-caldav-cross-account.js
 
 diff --git a/server/routes/calendar/helpers.js b/server/routes/calendar/helpers.js
-index dc480fb..09e7778 100644
+index dc480fb4..09e77789 100644
 --- a/server/routes/calendar/helpers.js
 +++ b/server/routes/calendar/helpers.js
 @@ -22,6 +22,7 @@ import {
@@ -47,7 +47,7 @@ index dc480fb..09e7778 100644
    const offered = database.prepare(`
 diff --git a/server/services/caldav-cross-account.js b/server/services/caldav-cross-account.js
 new file mode 100644
-index 0000000..a3afb4a
+index 00000000..a3afb4a9
 --- /dev/null
 +++ b/server/services/caldav-cross-account.js
 @@ -0,0 +1,278 @@
@@ -330,7 +330,7 @@ index 0000000..a3afb4a
 +  return 'moved';
 +}
 diff --git a/server/services/caldav-outbound.js b/server/services/caldav-outbound.js
-index fe98e00..0754793 100644
+index fe98e00b..07547934 100644
 --- a/server/services/caldav-outbound.js
 +++ b/server/services/caldav-outbound.js
 @@ -31,6 +31,7 @@ import { icsSnapshot } from './outbound-echo.js';
@@ -390,10 +390,10 @@ index fe98e00..0754793 100644
        // Kalenderliste unbekannt (Auflistung gescheitert): der Umzug bleibt
        // vorgemerkt, der Sync-Lauf entscheidet mit einer echten Liste.
 diff --git a/server/services/caldav-sync/run.js b/server/services/caldav-sync/run.js
-index 65377e8..3436f20 100644
+index 9f3680d9..8f0f624e 100644
 --- a/server/services/caldav-sync/run.js
 +++ b/server/services/caldav-sync/run.js
-@@ -30,6 +30,7 @@ import {
+@@ -31,6 +31,7 @@ import {
    uploadWaitingEvents,
  } from './uploads.js';
  import { getAllAccounts } from './accounts.js';
@@ -401,7 +401,7 @@ index 65377e8..3436f20 100644
  
  /** @typedef {ReturnType<typeof import('../../db.js').get>} Connection */
  
-@@ -49,6 +50,19 @@ function accountUrls(conn, account) {
+@@ -50,6 +51,19 @@ function accountUrls(conn, account) {
    ];
  }
  
@@ -421,7 +421,7 @@ index 65377e8..3436f20 100644
  // --------------------------------------------------------
  // Sync
  // --------------------------------------------------------
-@@ -613,6 +627,7 @@ async function syncAccount(account, makeClient, inbound) {
+@@ -616,6 +630,7 @@ async function syncAccount(account, makeClient, inbound) {
      reportWaitingDeletions(conn, account);
      const pushed = await processPendingUpdates(conn, client, 'caldav', acc.objectIndex, calendarsByUrl, {
        accountId: account.id, fullRun: true, stop,
@@ -429,7 +429,7 @@ index 65377e8..3436f20 100644
      });
      if (pushed) log.info(`${pushed} local change(s) pushed to the server.`);
    } catch (err) {
-@@ -985,6 +1000,7 @@ async function runFlushOutbound(conn, { createClient } = {}) {
+@@ -989,6 +1004,7 @@ async function runFlushOutbound(conn, { createClient } = {}) {
        if (deletions.length || updates.length) {
          const res = await flushAccount(conn, client, 'caldav', {
            deletions, updates, needsCalendars, accountId: account.id, isSelected, stop,
@@ -439,7 +439,7 @@ index 65377e8..3436f20 100644
          total.updated += res.updated;
 diff --git a/test/test-fork-caldav-cross-account.js b/test/test-fork-caldav-cross-account.js
 new file mode 100644
-index 0000000..fbee8e3
+index 00000000..fbee8e3b
 --- /dev/null
 +++ b/test/test-fork-caldav-cross-account.js
 @@ -0,0 +1,376 @@

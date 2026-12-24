@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 18:35:59 +0100
-Subject: [PATCH] feat(shopping): remember items per list for suggestions and
- categories (SHOPPING_ITEM_MEMORY, default on)
+Subject: [PATCH 6/6] feat(shopping): remember items per list for suggestions
+ and categories (SHOPPING_ITEM_MEMORY, default on)
 
 Upstream's quick-add suggestions read the item rows that are still on a
 list, so "clear checked" and single deletes made them forget, and a typed
@@ -42,9 +42,10 @@ source still differ either way: table-ownership (no owner line for the
 fork table), openapi-coverage and openapi-reasons (the forget route is
 not in the OpenAPI document).
 ---
- public/pages/shopping.js                      |  24 +-
+ public/pages/shopping/data.ts                 |   4 +
+ public/pages/shopping/views/quick-add.ts      |  23 +-
  public/styles/shopping.css                    |  65 +++
- public/utils/shopping-item-memory.js          | 156 +++++++
+ public/utils/shopping-item-memory.ts          | 164 +++++++
  server/db.js                                  |   6 +
  server/routes/shopping/catalog.ts             |   4 +
  server/routes/shopping/index.ts               |   3 +
@@ -52,11 +53,11 @@ not in the OpenAPI document).
  server/routes/shopping/items.ts               |   9 +-
  server/services/shopping-item-memory.ts       | 334 +++++++++++++++
  test/test-fork-shopping-item-memory-off.js    |  80 ++++
- test/test-fork-shopping-item-memory-routes.js | 284 +++++++++++++
- test/test-fork-shopping-item-memory-ui.js     | 400 ++++++++++++++++++
+ test/test-fork-shopping-item-memory-routes.js | 284 ++++++++++++
+ test/test-fork-shopping-item-memory-ui.js     | 404 ++++++++++++++++++
  test/test-fork-shopping-item-memory.js        | 371 ++++++++++++++++
- 13 files changed, 1869 insertions(+), 5 deletions(-)
- create mode 100644 public/utils/shopping-item-memory.js
+ 14 files changed, 1884 insertions(+), 5 deletions(-)
+ create mode 100644 public/utils/shopping-item-memory.ts
  create mode 100644 server/routes/shopping/item-memory.ts
  create mode 100644 server/services/shopping-item-memory.ts
  create mode 100644 test/test-fork-shopping-item-memory-off.js
@@ -64,54 +65,77 @@ not in the OpenAPI document).
  create mode 100644 test/test-fork-shopping-item-memory-ui.js
  create mode 100644 test/test-fork-shopping-item-memory.js
 
-diff --git a/public/pages/shopping.js b/public/pages/shopping.js
-index e3333c5..ae587f2 100644
---- a/public/pages/shopping.js
-+++ b/public/pages/shopping.js
-@@ -17,6 +17,8 @@ import { formRowsHtml, formRowHtml } from '/utils/form-row.js';
- import { readRowHtml, readDetailsLabel } from '/utils/read-row.js';
- import { promptModal, openModal, closeModal, captureModalContext, captureOpenContext, isModalContextCurrent, confirmModal, reportFieldError, refocusAfterRender, advancedSection } from '/components/modal.js';
- import { DEFAULT_CATEGORY_NAME, categoryLabel } from '/utils/shopping-categories.js';
+diff --git a/public/pages/shopping/data.ts b/public/pages/shopping/data.ts
+index b6b4a183..53860c8f 100644
+--- a/public/pages/shopping/data.ts
++++ b/public/pages/shopping/data.ts
+@@ -6,6 +6,8 @@ import { api } from '/api.js';
+ import { t } from '/i18n.js';
+ import { clearBulkPill } from '/utils/bulk-pill.ts';
+ import { showToast } from '/utils/toast-show.ts';
 +// Fork (patch 0006): the list's item memory (SHOPPING_ITEM_MEMORY on the server).
-+import { noteItemMemory, itemMemoryOn, suggestionsPath, suggestionExtrasHtml, wireForgetButtons, forgetRow, prefillCategory, quickAddBody } from '/utils/shopping-item-memory.js';
- import { addLocalDays, todayKey } from '/shared/date.js';
- import { renderKitchenTabsBar, refreshKitchenBadges, setKitchenTabsTrailing } from '/utils/kitchen-tabs.js';
- import { mayImportMealPlan, mayTransferShoppingToPantry, announceTransfer, transferMessage } from '/utils/kitchen-transfer.js';
-@@ -1849,8 +1851,13 @@ function wireAutocomplete(container) {
++import { noteItemMemory } from '/utils/shopping-item-memory.ts';
+ import { shopState, shopHooks, state } from './state.ts';
+ import { intents, pendingRemovals, settledAt, _appliedLoad, beginLoad, endLoad, removalHides, clearItems, checkedOf, settleIntents } from './sync.ts';
+ import { loadTickedOpen, loadCollapsedCategories } from './storage.ts';
+@@ -268,6 +270,8 @@ export async function loadItems(listId: number | null, { prefetched = null }: {
+     shopState._itemsListId = listId;
+     settleIntents(state.items, listId!, { fromCache, startedAt });
+     state.activeList = data.list ?? null;
++    // Fork (patch 0006): does the server keep this list's item memory?
++    noteItemMemory(listId, data);
+     // Dem Feed sagen, welchen Stand die Seite jetzt haelt: die Antwort traegt
+     // die Laufnummer, zu der ihre Artikel gehoeren. Auch eine gecachte - sie
+     // IST der Stand, den die Seite zeigt, und liegt er unter der Laufnummer,
+diff --git a/public/pages/shopping/views/quick-add.ts b/public/pages/shopping/views/quick-add.ts
+index d2680ffe..4a3028f9 100644
+--- a/public/pages/shopping/views/quick-add.ts
++++ b/public/pages/shopping/views/quick-add.ts
+@@ -8,6 +8,8 @@ import { t } from '/i18n.js';
+ import { html, nothing } from 'lit-html';
+ import { draw } from '/utils/lit-draw.ts';
+ import { DEFAULT_CATEGORY_NAME, categoryLabel } from '/utils/shopping-categories.ts';
++// Fork (patch 0006): the list's item memory (SHOPPING_ITEM_MEMORY on the server).
++import { itemMemoryOn, suggestionsPath, suggestionExtras, wireForgetButtons, forgetRow, prefillCategory, quickAddBody } from '/utils/shopping-item-memory.ts';
+ import { findPageFab } from '/utils/fab.ts';
+ import { showToast, feedbackScope } from '/utils/toast-show.ts';
+ import { shopState, shopHooks, state } from '../state.ts';
+@@ -141,8 +143,13 @@ export function wireAutocomplete(container: HTMLElement) {
  
-     autocompleteTimeout = setTimeout(async () => {
+     shopState.autocompleteTimeout = setTimeout(async () => {
        try {
 -        const data = await api.get(`/shopping/suggestions?q=${encodeURIComponent(q)}`);
 +        const listId = state.activeListId;
 +        const data = await api.get(suggestionsPath(q, listId));
          const suggestions = data.data ?? [];
 +        // Fork (patch 0006): the form shows the category the server will give the typed name.
-+        prefillCategory(container.querySelector('#item-cat-select'), {
-+          suggestions, answered: data, typed: input.value, chosen: quickAddCategoryChosen, reset: resetQuickAddCategory,
++        prefillCategory(container.querySelector<HTMLSelectElement>('#item-cat-select'), {
++          suggestions, answered: data, typed: input.value, chosen: shopState.quickAddCategoryChosen, reset: resetQuickAddCategory,
 +        });
          if (!suggestions.length) { dropdown.hidden = true; return; }
  
-         dropdown.replaceChildren();
-@@ -1861,7 +1868,8 @@ function wireAutocomplete(container) {
-         dropdown.insertAdjacentHTML('beforeend', suggestions.map((s, i) =>
-           `<div class="autocomplete-item" data-idx="${i}" data-name="${esc(s.name)}"
-                 data-category="${esc(s.category ?? '')}" data-quantity="${esc(s.quantity ?? '')}"><span>${esc(s.name)}</span>${
--            tickedItemNamed(s.name) ? `<span class="autocomplete-item__state">${esc(t('shopping.itemStateChecked'))}</span>` : ''}</div>`
-+            tickedItemNamed(s.name) ? `<span class="autocomplete-item__state">${esc(t('shopping.itemStateChecked'))}</span>` : ''}${
-+            suggestionExtrasHtml(s, data)}</div>`
-         ).join(''));
+         // Angezeigt wird nur der Name - Kategorie/Menge reisen unsichtbar als
+@@ -152,7 +159,8 @@ export function wireAutocomplete(container: HTMLElement) {
+         draw(dropdown, html`${suggestions.map((s: { name: string; category?: string | null; quantity?: string | null }, i: number) =>
+           html`<div class="autocomplete-item" data-idx="${i}" data-name="${s.name}"
+                 data-category="${s.category ?? ''}" data-quantity="${s.quantity ?? ''}"><span>${s.name}</span>${
+-            tickedItemNamed(s.name) ? html`<span class="autocomplete-item__state">${t('shopping.itemStateChecked')}</span>` : nothing}</div>`
++            tickedItemNamed(s.name) ? html`<span class="autocomplete-item__state">${t('shopping.itemStateChecked')}</span>` : nothing}${
++            suggestionExtras(s, data)}</div>`
+         )}`);
          dropdown.hidden = false;
          activeIdx = -1;
-@@ -1873,6 +1881,8 @@ function wireAutocomplete(container) {
-             dropdown.hidden = true;
+@@ -165,6 +173,9 @@ export function wireAutocomplete(container: HTMLElement) {
            });
          });
+ 
 +        // Fork (patch 0006): the forget buttons of an answer from the list's memory.
 +        if (data.list_memory === true) wireForgetButtons(dropdown, { listId, onForgot: () => { activeIdx = -1; } });
- 
++
          if (window.lucide) window.lucide.createIcons({ el: dropdown });
        } catch { dropdown.hidden = true; }
-@@ -1896,6 +1906,10 @@ function wireAutocomplete(container) {
+     }, 200);
+@@ -187,6 +198,10 @@ export function wireAutocomplete(container: HTMLElement) {
        e.preventDefault();
        applyAutocompleteSuggestion(container, items[activeIdx]);
        dropdown.hidden = true;
@@ -122,31 +146,22 @@ index e3333c5..ae587f2 100644
      } else if (e.key === 'Escape') {
        dropdown.hidden = true;
      }
-@@ -2131,7 +2145,9 @@ function wireQuickAdd(container) {
+@@ -412,7 +427,9 @@ export function wireQuickAdd(container: HTMLElement) {
          // ein Satz sagt, was aus der Eingabe geworden ist.
-         window.yuvomi.showToast(t('shopping.itemBackToast', { name: revive.name }), 'info', 3000, null, { scope });
+         showToast(t('shopping.itemBackToast', { name: revive.name }), 'info', 3000, null, { scope });
        } else {
 -        const data = await api.post(`/shopping/${state.activeListId}/items`, { name, quantity, category });
 +        // Fork (patch 0006): with the list's memory, the category only when chosen by hand.
 +        const data = await api.post(`/shopping/${state.activeListId}/items`,
-+          quickAddBody({ name, quantity, category }, { chosen: quickAddCategoryChosen, listId: state.activeListId }));
-         acknowledgeOwnChange(data);
++          quickAddBody({ name, quantity, category }, { chosen: shopState.quickAddCategoryChosen, listId: state.activeListId }));
+         shopHooks.acknowledgeOwnChange!(data);
          state.items.push(data.data);
          // Einfügen in DOM ohne komplettes Re-Render
-@@ -4118,6 +4134,8 @@ async function loadItems(listId, { prefetched = null } = {}) {
-     _itemsListId = listId;
-     settleIntents(state.items, listId, { fromCache, startedAt });
-     state.activeList = data.list ?? null;
-+    // Fork (patch 0006): does the server keep this list's item memory?
-+    noteItemMemory(listId, data);
-     // Dem Feed sagen, welchen Stand die Seite jetzt haelt: die Antwort traegt
-     // die Laufnummer, zu der ihre Artikel gehoeren. Auch eine gecachte - sie
-     // IST der Stand, den die Seite zeigt, und liegt er unter der Laufnummer,
 diff --git a/public/styles/shopping.css b/public/styles/shopping.css
-index 1eaf91d..b409023 100644
+index 519e5dd2..54c7a581 100644
 --- a/public/styles/shopping.css
 +++ b/public/styles/shopping.css
-@@ -574,6 +574,71 @@
+@@ -582,6 +582,71 @@
    color: var(--color-text-secondary);
  }
  
@@ -218,12 +233,12 @@ index 1eaf91d..b409023 100644
  .autocomplete-item:hover,
  .autocomplete-item--active {
    background-color: var(--color-accent-light);
-diff --git a/public/utils/shopping-item-memory.js b/public/utils/shopping-item-memory.js
+diff --git a/public/utils/shopping-item-memory.ts b/public/utils/shopping-item-memory.ts
 new file mode 100644
-index 0000000..9e328ee
+index 00000000..6dc78fc8
 --- /dev/null
-+++ b/public/utils/shopping-item-memory.js
-@@ -0,0 +1,156 @@
++++ b/public/utils/shopping-item-memory.ts
+@@ -0,0 +1,164 @@
 +/**
 + * Module: Shopping item memory, client side (fork patch 0006)
 + * Purpose: quick add on a list whose server keeps a per-list item memory
@@ -236,36 +251,44 @@ index 0000000..9e328ee
 + *
 + * Everything here waits for `item_memory: true` in the items response of the
 + * list (GET /shopping/:listId/items). Without it - an upstream server, the
-+ * switch off, upstream's own test stubs - shopping.js does what upstream does.
-+ * The hooks in shopping.js are one line each; the logic lives here.
++ * switch off, upstream's own test stubs - the page does what upstream does.
++ * The hooks in pages/shopping/ (data.ts, views/quick-add.ts) are one line each;
++ * the logic lives here.
 + */
 +
 +import { api } from '/api.js';
 +import { getLocale } from '/i18n.js';
-+import { esc } from '/utils/html.js';
-+import { categoryLabel } from '/utils/shopping-categories.js';
++import { html, nothing } from 'lit-html';
++import { categoryLabel } from '/utils/shopping-categories.ts';
++import { showToast } from '/utils/toast-show.ts';
++import type { Markup } from '/utils/lit-draw.ts';
++
++type ListId = number | null | undefined;
++type Suggestion = { name: string; category?: string | null; quantity?: string | null };
++type Answer = { item_memory?: boolean; list_memory?: boolean } | null | undefined;
++type Reset = (catSelect: HTMLSelectElement) => void;
 +
 +/** listId -> whether its items response said `item_memory: true`. */
-+const memoryByList = new Map();
++const memoryByList = new Map<number, boolean>();
 +
 +/** Notes from an items response whether the server keeps this list's memory. */
-+export function noteItemMemory(listId, response) {
++export function noteItemMemory(listId: ListId, response: Answer) {
 +  memoryByList.set(Number(listId), response?.item_memory === true);
 +}
 +
-+export function itemMemoryOn(listId) {
++export function itemMemoryOn(listId: ListId) {
 +  return memoryByList.get(Number(listId)) === true;
 +}
 +
 +/** The same rule as the server's nameKey (server/services/shopping-item-memory.ts). */
-+export function nameKey(name) {
++export function nameKey(name: unknown) {
 +  return String(name ?? '').normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
 +}
 +
 +// Two languages of this household's UI, English for every other one. The
 +// fork keeps its sentences here instead of in public/locales/*.json, which
 +// upstream rewrites with every release.
-+const TEXT = {
++const TEXT: Record<string, { forget: string; forgetFailed: string }> = {
 +  en: {
 +    forget: 'Remove “{{name}}” from suggestions',
 +    forgetFailed: 'Could not remove “{{name}}” from the suggestions.',
@@ -276,16 +299,16 @@ index 0000000..9e328ee
 +  },
 +};
 +
-+function text(key, params = {}) {
++function text(key: 'forget' | 'forgetFailed', params: Record<string, string> = {}) {
 +  const lang = String(getLocale?.() ?? 'en').toLowerCase().split('-')[0];
 +  const template = (TEXT[lang] ?? TEXT.en)[key] ?? TEXT.en[key];
 +  return template.replace(/\{\{(\w+)\}\}/g, (m, name) => (name in params ? String(params[name]) : m));
 +}
 +
 +/** The suggestions request: with the list while its memory is on, else upstream's. */
-+export function suggestionsPath(q, listId) {
++export function suggestionsPath(q: string, listId: ListId) {
 +  const path = `/shopping/suggestions?q=${encodeURIComponent(q)}`;
-+  return itemMemoryOn(listId) ? `${path}&list_id=${encodeURIComponent(listId)}` : path;
++  return itemMemoryOn(listId) ? `${path}&list_id=${encodeURIComponent(String(listId))}` : path;
 +}
 +
 +/**
@@ -293,13 +316,13 @@ index 0000000..9e328ee
 + * the remembered category and the forget button. Only for an answer that
 + * came from a list's memory (`list_memory: true`).
 + */
-+export function suggestionExtrasHtml(suggestion, answered) {
-+  if (answered?.list_memory !== true) return '';
++export function suggestionExtras(suggestion: Suggestion, answered: Answer): Markup {
++  if (answered?.list_memory !== true) return nothing;
 +  const label = text('forget', { name: suggestion.name });
 +  const category = suggestion.category
-+    ? `<span class="autocomplete-item__category">${esc(categoryLabel(suggestion.category))}</span>`
-+    : '';
-+  return `${category}<button type="button" class="autocomplete-item__forget" aria-label="${esc(label)}" title="${esc(label)}" tabindex="-1"><i data-lucide="x" class="icon-md" aria-hidden="true"></i></button>`;
++    ? html`<span class="autocomplete-item__category">${categoryLabel(suggestion.category)}</span>`
++    : nothing;
++  return html`${category}<button type="button" class="autocomplete-item__forget" aria-label="${label}" title="${label}" tabindex="-1"><i data-lucide="x" class="icon-md" aria-hidden="true"></i></button>`;
 +}
 +
 +/**
@@ -308,15 +331,15 @@ index 0000000..9e328ee
 + * (the caller's index starts over in `onForgot`), and puts the default back
 + * if the form showed the forgotten name's category. A refusal keeps the row
 + * and says so.
-+ * @returns {Promise<boolean>} whether the name is forgotten
++ * @returns whether the name is forgotten
 + */
-+export async function forgetRow(dropdown, row, listId, onForgot) {
++export async function forgetRow(dropdown: HTMLElement, row: HTMLElement | null, listId: ListId, onForgot?: () => void): Promise<boolean> {
 +  const name = row?.dataset?.name;
-+  if (!name) return false;
++  if (!row || !name) return false;
 +  try {
 +    await api.delete(`/shopping/${listId}/suggestions?name=${encodeURIComponent(name)}`);
 +  } catch {
-+    window.yuvomi?.showToast?.(text('forgetFailed', { name }), 'danger');
++    showToast(text('forgetFailed', { name }), 'danger');
 +    return false;
 +  }
 +  row.remove();
@@ -336,18 +359,18 @@ index 0000000..9e328ee
 + * with it the dropdown) where it is; stopPropagation keeps the row from
 + * taking the press as a pick.
 + */
-+export function wireForgetButtons(dropdown, { listId, onForgot }) {
-+  dropdown.querySelectorAll('.autocomplete-item__forget').forEach((button) => {
++export function wireForgetButtons(dropdown: HTMLElement, { listId, onForgot }: { listId: ListId; onForgot?: () => void }) {
++  dropdown.querySelectorAll<HTMLElement>('.autocomplete-item__forget').forEach((button) => {
 +    button.addEventListener('mousedown', (e) => {
 +      e.preventDefault();
 +      e.stopPropagation();
-+      return forgetRow(dropdown, button.closest('.autocomplete-item'), listId, onForgot);
++      return forgetRow(dropdown, button.closest<HTMLElement>('.autocomplete-item'), listId, onForgot);
 +    });
 +  });
 +}
 +
 +/** The category prefillCategory put in the form, and for which typed name. */
-+let shown = null;
++let shown: { catSelect: HTMLSelectElement; reset: Reset; key: string; category: string } | null = null;
 +
 +/**
 + * While nobody chose a category by hand, the form shows what the server will
@@ -356,7 +379,7 @@ index 0000000..9e328ee
 + * after a picked suggestion whose name was then typed over. The display only:
 + * the POST leaves the category to the server anyway (quickAddBody).
 + */
-+export function prefillCategory(catSelect, { suggestions, answered, typed, chosen, reset }) {
++export function prefillCategory(catSelect: HTMLSelectElement | null, { suggestions, answered, typed, chosen, reset }: { suggestions: Suggestion[]; answered: Answer; typed: string; chosen: boolean; reset: Reset }) {
 +  if (!catSelect || answered?.list_memory !== true || chosen) return;
 +  const key = nameKey(typed);
 +  const exact = key ? suggestions.find((s) => nameKey(s.name) === key) : undefined;
@@ -376,12 +399,12 @@ index 0000000..9e328ee
 + * chosen by hand goes with `category_chosen: true`, so the server remembers
 + * it even when it is the default one.
 + */
-+export function quickAddBody({ name, quantity, category }, { chosen, listId }) {
++export function quickAddBody({ name, quantity, category }: { name: string; quantity: string | null; category: string }, { chosen, listId }: { chosen: boolean; listId: ListId }) {
 +  if (!itemMemoryOn(listId)) return { name, quantity, category };
 +  return chosen ? { name, quantity, category, category_chosen: true } : { name, quantity };
 +}
 diff --git a/server/db.js b/server/db.js
-index e9a1708..8f4a999 100644
+index e9a17088..8f4a999d 100644
 --- a/server/db.js
 +++ b/server/db.js
 @@ -26,6 +26,7 @@ import { createLogger } from './logger.js';
@@ -405,7 +428,7 @@ index e9a1708..8f4a999 100644
    // Header ist der einzige Beleg, der nicht auf einer API-Zusage beruht.
    if (DB_KEY) assertStoredEncrypted();
 diff --git a/server/routes/shopping/catalog.ts b/server/routes/shopping/catalog.ts
-index 3fc953f..6093d86 100644
+index 3fc953f1..6093d868 100644
 --- a/server/routes/shopping/catalog.ts
 +++ b/server/routes/shopping/catalog.ts
 @@ -10,6 +10,7 @@ import {
@@ -427,7 +450,7 @@ index 3fc953f..6093d86 100644
      if (q.length < 1) return res.json({ data: [] });
  
 diff --git a/server/routes/shopping/index.ts b/server/routes/shopping/index.ts
-index 366d5b6..f347de5 100644
+index 366d5b67..f347de52 100644
 --- a/server/routes/shopping/index.ts
 +++ b/server/routes/shopping/index.ts
 @@ -13,6 +13,7 @@ import { registerCategoryRoutes } from './categories.ts';
@@ -449,7 +472,7 @@ index 366d5b6..f347de5 100644
  registerListItemRoutes(router);
 diff --git a/server/routes/shopping/item-memory.ts b/server/routes/shopping/item-memory.ts
 new file mode 100644
-index 0000000..ddab53e
+index 00000000..ddab53e8
 --- /dev/null
 +++ b/server/routes/shopping/item-memory.ts
 @@ -0,0 +1,138 @@
@@ -592,18 +615,18 @@ index 0000000..ddab53e
 +  });
 +}
 diff --git a/server/routes/shopping/items.ts b/server/routes/shopping/items.ts
-index 95318a6..0718b5e 100644
+index b52409fa..973086ce 100644
 --- a/server/routes/shopping/items.ts
 +++ b/server/routes/shopping/items.ts
-@@ -33,6 +33,7 @@ import {
-   loadListItems,
+@@ -34,6 +34,7 @@ import {
    ACCEPTS_NEW_ITEMS_SQL,
+   ESTIMATED_PRICE_SQL,
  } from './core.ts';
 +import { categoryFromItemMemory, itemMemoryFields, rememberChosenCategory } from './item-memory.ts';
  
  // --------------------------------------------------------
  // Laufnummern (Migration v196): eine je Liste, bewegt von Triggern bei jeder
-@@ -443,7 +444,8 @@ export function registerListItemRoutes(router: any) {
+@@ -444,7 +445,8 @@ export function registerListItemRoutes(router: any) {
      // Antworten beim Oeffnen - Laufnummern zuerst oder Artikel zuerst -, ob
      // eine Aenderung dazwischen bis zur uebernaechsten verloren geht.
      // Synchron mit dem Lesen der Artikel, also derselbe Stand.
@@ -613,7 +636,7 @@ index 95318a6..0718b5e 100644
    });
  
    // --------------------------------------------------------
-@@ -534,7 +536,8 @@ export function registerListItemRoutes(router: any) {
+@@ -535,7 +537,8 @@ export function registerListItemRoutes(router: any) {
      // direkter API-Aufruf).
      const validNames = validCategoryNames();
      const defaultCat = (validNames.includes('Sonstiges') ? 'Sonstiges' : validNames.at(-1)) ?? 'Sonstiges';
@@ -623,9 +646,9 @@ index 95318a6..0718b5e 100644
  
      const vName  = str(req.body.name, 'name', { max: MAX_TITLE });
      const vQty   = str(req.body.quantity, 'quantity', { max: MAX_SHORT, required: false });
-@@ -554,6 +557,8 @@ export function registerListItemRoutes(router: any) {
+@@ -555,6 +558,8 @@ export function registerListItemRoutes(router: any) {
      const item = db.get()
-       .prepare('SELECT * FROM shopping_items WHERE id = ?')
+       .prepare(`SELECT *, ${ESTIMATED_PRICE_SQL} FROM shopping_items WHERE id = ?`)
        .get(result.lastInsertRowid);
 +    // Fork (patch 0006): a category picked by hand is remembered, even the default one.
 +    rememberChosenCategory(req, item);
@@ -634,7 +657,7 @@ index 95318a6..0718b5e 100644
      // Artikel gleich mit (#831) - sonst hinge er bis zum nächsten Sync-Intervall
 diff --git a/server/services/shopping-item-memory.ts b/server/services/shopping-item-memory.ts
 new file mode 100644
-index 0000000..7ba762f
+index 00000000..3ce69f1e
 --- /dev/null
 +++ b/server/services/shopping-item-memory.ts
 @@ -0,0 +1,334 @@
@@ -698,7 +721,7 @@ index 0000000..7ba762f
 + * The form of a name that decides whether two names are the same item:
 + * composed Unicode, trimmed, inner whitespace collapsed, lower case
 + * (`toLowerCase()` folds umlauts too, unlike SQLite's lower()). The client
-+ * uses the same rule (public/utils/shopping-item-memory.js).
++ * uses the same rule (public/utils/shopping-item-memory.ts).
 + */
 +export function nameKey(name: unknown): string {
 +  return String(name ?? '').normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -974,7 +997,7 @@ index 0000000..7ba762f
 +}
 diff --git a/test/test-fork-shopping-item-memory-off.js b/test/test-fork-shopping-item-memory-off.js
 new file mode 100644
-index 0000000..e043a69
+index 00000000..e043a698
 --- /dev/null
 +++ b/test/test-fork-shopping-item-memory-off.js
 @@ -0,0 +1,80 @@
@@ -1060,7 +1083,7 @@ index 0000000..e043a69
 +});
 diff --git a/test/test-fork-shopping-item-memory-routes.js b/test/test-fork-shopping-item-memory-routes.js
 new file mode 100644
-index 0000000..7959650
+index 00000000..79596505
 --- /dev/null
 +++ b/test/test-fork-shopping-item-memory-routes.js
 @@ -0,0 +1,284 @@
@@ -1350,13 +1373,13 @@ index 0000000..7959650
 +});
 diff --git a/test/test-fork-shopping-item-memory-ui.js b/test/test-fork-shopping-item-memory-ui.js
 new file mode 100644
-index 0000000..4ff6d10
+index 00000000..06775de8
 --- /dev/null
 +++ b/test/test-fork-shopping-item-memory-ui.js
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,404 @@
 +/**
 + * Fork test (patch 0006): the client side of the per-list item memory -
-+ * public/utils/shopping-item-memory.js and its hooks in shopping.js
++ * public/utils/shopping-item-memory.ts and its hooks in pages/shopping/
 + * (loadItems, wireAutocomplete, wireQuickAdd).
 + *
 + * The client follows the memory only when the items response of the list
@@ -1368,6 +1391,7 @@ index 0000000..4ff6d10
 + */
 +import test from 'node:test';
 +import assert from 'node:assert/strict';
++import { litDocument, nodesMarkup } from './lit-markup.js';
 +
 +globalThis.HTMLElement = globalThis.HTMLElement ?? class {};
 +globalThis.customElements = globalThis.customElements ?? { define() {}, get() {} };
@@ -1387,8 +1411,8 @@ index 0000000..4ff6d10
 +  };
 +})();
 +
-+const { __test: shopping } = await import('../public/pages/shopping.js');
-+const memory = await import('../public/utils/shopping-item-memory.js');
++const { __test: shopping } = await import('../public/pages/shopping/index.ts');
++const memory = await import('/utils/shopping-item-memory.ts');
 +
 +const CATEGORIES = [
 +  { id: 1, name: 'Obst', icon: 'apple', sort_order: 0 },
@@ -1416,7 +1440,7 @@ index 0000000..4ff6d10
 +    listsError: null, itemsError: null, collapsedCategories: new Set(), tickedOpen: false,
 +  });
 +  shopping.setItemsListForTest(LIST.id);
-+  // "Chosen by hand" is module state of shopping.js; a case must not inherit it.
++  // "Chosen by hand" is module state of the page; a case must not inherit it.
 +  shopping.resetQuickAddCategory({ options: [], value: '' });
 +  memory.noteItemMemory(LIST.id, memoryOn ? { item_memory: true } : {});
 +}
@@ -1459,9 +1483,11 @@ index 0000000..4ff6d10
 +    hidden: true,
 +    rows,
 +    get html() { return html; },
-+    replaceChildren() { html = ''; rows.length = 0; },
-+    insertAdjacentHTML(_pos, markup) {
-+      html += markup;
++    ownerDocument: litDocument,
++    replaceChildren(...nodes) {
++      const markup = nodesMarkup(nodes);
++      html = markup;
++      rows.length = 0;
 +      for (const part of markup.split('<div class="autocomplete-item"').slice(1)) {
 +        const attr = (name) => unescapeHtml(part.match(new RegExp(`data-${name}="([^"]*)"`))?.[1] ?? '');
 +        const row = {
@@ -1572,8 +1598,9 @@ index 0000000..4ff6d10
 +  assert.deepEqual(paths(log), ['GET /shopping/suggestions?q=kar&list_id=5']);
 +  const [first, second] = f.dropdown.html.split('<div class="autocomplete-item"').slice(1);
 +  assert.match(first, /<span class="autocomplete-item__category">Obst<\/span>/);
-+  assert.match(first, /<button type="button" class="autocomplete-item__forget" aria-label="„Karotten &lt;b&gt;“ aus den Vorschlägen entfernen"/);
-+  assert.doesNotMatch(first, /<b>/, 'the name is markup-escaped');
++  // lit sets attributes through the DOM, so only text shows up escaped in the markup.
++  assert.match(first, /<button type="button" class="autocomplete-item__forget"[^>]* aria-label="„Karotten <b>“ aus den Vorschlägen entfernen"/);
++  assert.match(first, /<span>Karotten &lt;b&gt;<\/span>/, 'the name is markup-escaped');
 +  assert.match(second, /autocomplete-item__category">Sonstiges</);
 +  assert.equal(f.dropdown.rows[0].dataset.name, 'Karotten <b>');
 +});
@@ -1756,7 +1783,7 @@ index 0000000..4ff6d10
 +});
 diff --git a/test/test-fork-shopping-item-memory.js b/test/test-fork-shopping-item-memory.js
 new file mode 100644
-index 0000000..d8f9296
+index 00000000..d8f92962
 --- /dev/null
 +++ b/test/test-fork-shopping-item-memory.js
 @@ -0,0 +1,371 @@

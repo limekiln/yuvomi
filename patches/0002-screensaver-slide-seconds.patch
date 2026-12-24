@@ -1,7 +1,7 @@
-From ee2413667db03b4dae77064fe754b5b577e8c862 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 20:46:32 +0100
-Subject: [PATCH 2/3] feat(screensaver): slide interval from
+Subject: [PATCH 2/6] feat(screensaver): slide interval from
  SCREENSAVER_SLIDE_SECONDS (default 30)
 
 The server sends slideSeconds (5-3600, invalid values fall back to 30
@@ -10,14 +10,14 @@ keeps upstream's 20 s for an answer without it.
 ---
  public/components/photo-screensaver.js |   8 +-
  server/routes/screensaver.js           |  28 +++++-
- test/test-screensaver-display-route.js | 101 +++++++++++++++++++++
+ test/test-screensaver-display-route.js | 109 +++++++++++++++++++++++
  test/test-screensaver-display.js       | 117 +++++++++++++++++++++++++
- 4 files changed, 252 insertions(+), 2 deletions(-)
+ 4 files changed, 260 insertions(+), 2 deletions(-)
  create mode 100644 test/test-screensaver-display-route.js
  create mode 100644 test/test-screensaver-display.js
 
 diff --git a/public/components/photo-screensaver.js b/public/components/photo-screensaver.js
-index 2f93b39..77d8c00 100644
+index 940da901..89e2f3d6 100644
 --- a/public/components/photo-screensaver.js
 +++ b/public/components/photo-screensaver.js
 @@ -21,6 +21,12 @@ function idleMs() {
@@ -43,10 +43,10 @@ index 2f93b39..77d8c00 100644
    } catch {
      // Screensaver is optional; try again after one more idle period, without
 diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
-index d811bcf..dbc3676 100644
+index 1ddfe600..313fef75 100644
 --- a/server/routes/screensaver.js
 +++ b/server/routes/screensaver.js
-@@ -25,6 +25,31 @@ function config() {
+@@ -28,6 +28,31 @@ function config() {
    };
  }
  
@@ -78,7 +78,7 @@ index d811bcf..dbc3676 100644
  function cfgSet(key, value) {
    db.get().prepare(`INSERT INTO sync_config (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value,
-@@ -158,7 +183,7 @@ router.get('/photos', validateRequest(), async (_req, res) => {
+@@ -191,7 +216,7 @@ router.get('/photos', validateRequest(), async (_req, res) => {
          city: asset.exifInfo?.city || null,
          country: asset.exifInfo?.country || null,
        }));
@@ -87,18 +87,18 @@ index d811bcf..dbc3676 100644
    } catch (error) {
      log.warn('Could not load Immich screensaver photos:', error.message);
      res.status(502).json({ error: 'Immich is unavailable.', code: 502 });
-@@ -200,4 +225,5 @@ export function isScreensaverEnabled() {
+@@ -232,4 +257,5 @@ export function isScreensaverEnabled() {
  }
  
- export const __test = { config, immichUrl };
+ export const __test = { config, immichUrl, staysOnServer };
 +export const __fork = { displaySettings };
  export default router;
 diff --git a/test/test-screensaver-display-route.js b/test/test-screensaver-display-route.js
 new file mode 100644
-index 0000000..d2c7d69
+index 00000000..f2c279b4
 --- /dev/null
 +++ b/test/test-screensaver-display-route.js
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,109 @@
 +/**
 + * Test: screensaver display settings on the server (fork)
 + * Purpose: SCREENSAVER_SLIDE_SECONDS reaches the browser with the photo list,
@@ -113,6 +113,7 @@ index 0000000..d2c7d69
 +
 +import test from 'node:test';
 +import assert from 'node:assert/strict';
++import { createServer } from 'node:http';
 +import express from 'express';
 +
 +const { __fork, default: screensaverRouter } = await import('../server/routes/screensaver.js');
@@ -126,35 +127,42 @@ index 0000000..d2c7d69
 +app.use('/api/v1/screensaver', screensaverRouter);
 +const server = app.listen(0, '127.0.0.1');
 +const baseUrl = await new Promise((r) => server.on('listening', () => r(`http://127.0.0.1:${server.address().port}`)));
-+test.after(() => server.close());
++
++// A local stand-in for Immich: the route uses upstream's own HTTP client, not fetch.
++let immichCalls = [];
++const immich = createServer((req, res) => {
++  immichCalls.push(req.url);
++  req.resume();
++  res.writeHead(200, { 'content-type': 'application/json' });
++  res.end(JSON.stringify([
++    { id: '11111111-1111-4111-8111-111111111111', localDateTime: '2026-01-01T10:00:00', exifInfo: {} },
++  ]));
++});
++await new Promise((r) => { immich.listen(0, '127.0.0.1', r); });
++test.after(() => {
++  server.close();
++  immich.closeAllConnections();
++  immich.close();
++});
 +
 +const ENV_KEYS = ['IMMICH_URL', 'IMMICH_API_KEY', 'IMMICH_SCREENSAVER_ALBUM_ID', 'SCREENSAVER_SLIDE_SECONDS'];
 +
 +/** Runs `fn` with exactly these environment values and a stub Immich. */
 +async function withEnv(values, fn) {
 +  const previous = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
-+  const realFetch = globalThis.fetch;
-+  const immichCalls = [];
++  immichCalls = [];
 +  for (const key of ENV_KEYS) delete process.env[key];
 +  Object.assign(process.env, values);
-+  globalThis.fetch = (url, options) => {
-+    if (String(url).startsWith(baseUrl)) return realFetch(url, options);
-+    immichCalls.push(String(url));
-+    return Promise.resolve(new Response(JSON.stringify([
-+      { id: '11111111-1111-4111-8111-111111111111', localDateTime: '2026-01-01T10:00:00', exifInfo: {} },
-+    ]), { status: 200, headers: { 'content-type': 'application/json' } }));
-+  };
 +  try {
 +    return await fn(immichCalls);
 +  } finally {
-+    globalThis.fetch = realFetch;
 +    for (const [key, value] of Object.entries(previous)) {
 +      if (value === undefined) delete process.env[key]; else process.env[key] = value;
 +    }
 +  }
 +}
 +
-+const IMMICH = { IMMICH_URL: 'https://photos.example', IMMICH_API_KEY: 'key' };
++const IMMICH = { IMMICH_URL: `http://127.0.0.1:${immich.address().port}`, IMMICH_API_KEY: 'key' };
 +
 +async function photos() {
 +  const res = await fetch(`${baseUrl}/api/v1/screensaver/photos`);
@@ -202,7 +210,7 @@ index 0000000..d2c7d69
 +});
 diff --git a/test/test-screensaver-display.js b/test/test-screensaver-display.js
 new file mode 100644
-index 0000000..829ec1c
+index 00000000..829ec1c4
 --- /dev/null
 +++ b/test/test-screensaver-display.js
 @@ -0,0 +1,117 @@
@@ -323,6 +331,3 @@ index 0000000..829ec1c
 +    gesture();
 +  }
 +});
--- 
-2.53.0
-
