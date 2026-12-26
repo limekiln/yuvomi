@@ -1,0 +1,1722 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: limekiln <24456286+limekiln@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:35:20 +0100
+Subject: [PATCH 2/2] feat(screensaver): hide a photo from the screensaver
+ (SCREENSAVER_HIDE_BUTTON, default on)
+
+A button puts the photo in front into the exclusion album, with a short undo. Paired wall displays may use it while the screensaver is switched on for them.
+---
+ public/components/photo-screensaver-hide.js | 222 ++++++
+ public/components/photo-screensaver.js      |  83 ++-
+ public/styles/screensaver.css               |  82 +++
+ server/display-scopes.js                    |  13 +-
+ server/routes/screensaver-hide.js           |  83 +++
+ server/routes/screensaver.js                |   8 +-
+ test/test-fork-screensaver-hide-routes.js   | 269 +++++++
+ test/test-fork-screensaver-hide-ui.js       | 764 ++++++++++++++++++++
+ 8 files changed, 1513 insertions(+), 11 deletions(-)
+ create mode 100644 public/components/photo-screensaver-hide.js
+ create mode 100644 server/routes/screensaver-hide.js
+ create mode 100644 test/test-fork-screensaver-hide-routes.js
+ create mode 100644 test/test-fork-screensaver-hide-ui.js
+
+diff --git a/public/components/photo-screensaver-hide.js b/public/components/photo-screensaver-hide.js
+new file mode 100644
+index 00000000..b1a628d7
+--- /dev/null
++++ b/public/components/photo-screensaver-hide.js
+@@ -0,0 +1,222 @@
++// Fork: hide the photo in front from the screensaver. A round button, a short
++// message with Undo, and the IDs hidden on this device. The hooks are in
++// photo-screensaver.js; the server side is server/routes/screensaver-hide.js.
++
++import { api } from '/api.js';
++import { getLocale } from '/i18n.js';
++import { ensureStyle } from '/utils/component-style.ts';
++
++// Longer than the crossfade: a tap cannot mean a photo the viewer does not
++// clearly see yet, and a double tap hides one photo.
++const LOCK_MS = 1_500;
++// After a tap the button moves to the next photo's corner, and Undo goes away:
++// the second tap of a double tap lands beside them.
++const GRACE_MS = 1_500;
++const MESSAGE_MS = 6_000;
++
++// Kept here and not in public/locales/*.json, which upstream rewrites with
++// every release. German and English; every other language gets English.
++const TEXT = {
++  en: {
++    button: 'Don\'t show this photo again',
++    hidden: 'Hidden',
++    undo: 'Undo',
++    undone: 'Will be shown again',
++    hideFailed: 'Could not hide the photo',
++    undoFailed: 'Could not undo',
++  },
++  de: {
++    button: 'Dieses Foto nicht mehr zeigen',
++    hidden: 'Ausgeblendet',
++    undo: 'Rückgängig',
++    undone: 'Wird wieder gezeigt',
++    hideFailed: 'Foto konnte nicht ausgeblendet werden',
++    undoFailed: 'Rückgängig hat nicht geklappt',
++  },
++};
++
++function text(key) {
++  const lang = String(getLocale?.() ?? 'en').toLowerCase().split('-')[0];
++  return (TEXT[lang] ?? TEXT.en)[key];
++}
++
++// The IDs hidden on this device. They only bridge sets asked for before the
++// server stored the hide; a later set that still holds a photo means it was
++// taken out of the album. `confirmed` are the stored ones with no undo running.
++const hidden = new Set();
++const confirmed = new Set();
++
++export function isHidden(id) {
++  return hidden.has(id);
++}
++
++/**
++ * Call before asking for a set, and the returned function once that set
++ * replaces the current one: the server had applied these hides.
++ */
++export function storedHides() {
++  const stored = [...confirmed];
++  return () => {
++    for (const id of stored) {
++      if (confirmed.delete(id)) hidden.delete(id);
++    }
++  };
++}
++
++export function isHideControl(target) {
++  return Boolean(target?.closest?.('.photo-screensaver__hide, .photo-screensaver__message'));
++}
++
++// A crossed-out eye.
++function icon() {
++  const namespace = 'http://www.w3.org/2000/svg';
++  const svg = document.createElementNS(namespace, 'svg');
++  for (const [name, value] of Object.entries({
++    viewBox: '0 0 24 24', width: '24', height: '24', fill: 'none', stroke: 'currentColor',
++    'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
++  })) svg.setAttribute(name, value);
++  const path = document.createElementNS(namespace, 'path');
++  path.setAttribute('d', 'M10.73 5.08a10.74 10.74 0 0 1 11.21 6.57 1 1 0 0 1 0 .7 10.75 10.75 0 0 1-1.45 2.49'
++    + 'M14.08 14.16a3 3 0 0 1-4.24-4.24'
++    + 'M17.48 17.5a10.75 10.75 0 0 1-15.42-5.15 1 1 0 0 1 0-.7 10.75 10.75 0 0 1 4.45-5.14'
++    + 'M2 2l20 20');
++  svg.append(path);
++  return svg;
++}
++
++/**
++ * Button and message for one screensaver overlay.
++ * @param {{ onHide: () => void }} options - `onHide` shows the next photo.
++ */
++export function createHideControl({ onHide }) {
++  ensureStyle('/styles/screensaver.css');
++
++  // The overlay is aria-hidden and any key dismisses it: out of the tab order.
++  const makeButton = (className) => {
++    const node = document.createElement('button');
++    node.className = className;
++    node.setAttribute('type', 'button');
++    node.setAttribute('tabindex', '-1');
++    return node;
++  };
++  const button = makeButton('photo-screensaver__hide');
++  button.setAttribute('aria-label', text('button'));
++  button.append(icon());
++  // No corner before the first photo is there.
++  button.hidden = true;
++  const message = document.createElement('div');
++  message.className = 'photo-screensaver__message';
++  message.hidden = true;
++  const sentence = document.createElement('span');
++  const undoButton = makeButton('photo-screensaver__undo');
++  undoButton.textContent = text('undo');
++  message.append(sentence, undoButton);
++
++  let front = null;
++  let locked = false;
++  let lockTimer;
++  let messageTimer;
++  let graceTimer;
++  let undo = null;
++  let destroyed = false;
++  // Every hide and undo tap is an action; only the latest writes the message.
++  let latest = 0;
++
++  const startGrace = () => {
++    clearTimeout(graceTimer);
++    graceTimer = setTimeout(() => { graceTimer = undefined; }, GRACE_MS);
++  };
++
++  const lock = () => {
++    clearTimeout(lockTimer);
++    locked = true;
++    button.dataset.locked = '';
++  };
++  lock();
++
++  const say = (action, key, onUndo = null) => {
++    if (destroyed || action !== latest) return;
++    undo = onUndo;
++    sentence.textContent = text(key);
++    undoButton.hidden = !onUndo;
++    message.hidden = false;
++    clearTimeout(messageTimer);
++    messageTimer = setTimeout(() => { message.hidden = true; }, MESSAGE_MS);
++  };
++
++  // The ID leaves the set only once the server confirmed the undo.
++  const takeBack = async (id, path) => {
++    const action = ++latest;
++    startGrace();
++    confirmed.delete(id);
++    try {
++      await api.delete(path);
++      hidden.delete(id);
++      say(action, 'undone');
++    } catch {
++      confirmed.add(id);
++      say(action, 'undoFailed');
++    }
++  };
++
++  const hide = async () => {
++    if (locked) return;
++    lock();
++    const action = ++latest;
++    // Before onHide(), which may close the overlay and destroy() this control.
++    startGrace();
++    // An older message goes, so its Undo cannot be taken for this photo's.
++    clearTimeout(messageTimer);
++    message.hidden = true;
++    undo = null;
++    const { id } = front;
++    const path = `/screensaver/photos/${encodeURIComponent(id)}/hide`;
++    hidden.add(id);
++    const sent = api.post(path, {});
++    onHide();
++    try {
++      const answer = await sent;
++      confirmed.add(id);
++      say(action, 'hidden', answer?.data?.undo ? () => takeBack(id, path) : null);
++    } catch {
++      hidden.delete(id);
++      say(action, 'hideFailed');
++    }
++  };
++
++  button.addEventListener('click', hide);
++  undoButton.addEventListener('click', () => {
++    const run = undo;
++    undo = null;
++    undoButton.hidden = true;
++    run?.();
++  });
++
++  return {
++    nodes: [button, message],
++    /** The caption sits in corner `index % 4`; the button takes the next one. */
++    setPosition(index) {
++      button.dataset.position = String((index + 1) % 4);
++      button.hidden = false;
++    },
++    /** Just tapped: touches and moves anywhere do not close the screensaver. */
++    ignoresTouch() {
++      return graceTimer !== undefined;
++    },
++    /** A photo has loaded and come to the front. */
++    photoInFront(photo) {
++      front = photo;
++      lock();
++      lockTimer = setTimeout(() => {
++        locked = false;
++        delete button.dataset.locked;
++      }, LOCK_MS);
++    },
++    destroy() {
++      destroyed = true;
++      clearTimeout(lockTimer);
++      clearTimeout(messageTimer);
++      clearTimeout(graceTimer);
++    },
++  };
++}
+diff --git a/public/components/photo-screensaver.js b/public/components/photo-screensaver.js
+index 3964de0b..4a49ac74 100644
+--- a/public/components/photo-screensaver.js
++++ b/public/components/photo-screensaver.js
+@@ -8,6 +8,8 @@ import {
+ } from '/utils/screensaver-idle.ts';
+ import { ensureStyle } from '/utils/component-style.ts';
+ import { isNightHours } from '/utils/night-hours.ts';
++// Fork: hide the photo in front.
++import { createHideControl, isHidden, isHideControl, storedHides } from '/components/photo-screensaver-hide.js';
+ 
+ // Not linked in index.html (Critique R19): the screensaver is the last thing a
+ // start needs. It loads with the first start, alongside the photo request, and
+@@ -37,6 +39,8 @@ let idleTimer;
+ let slideTimer;
+ let clockTimer;
+ let overlay;
++// Fork: button and message of the showing overlay, if the server offers hiding.
++let hideControl;
+ let run = 0;
+ // When the last counted pointermove was; see the listener and preview().
+ let lastMove = 0;
+@@ -61,11 +65,21 @@ function stop() {
+   slideTimer = undefined;
+   clearTimeout(clockTimer);
+   clockTimer = undefined;
++  hideControl?.destroy();
++  hideControl = undefined;
+   overlay?.remove();
+   overlay = undefined;
+ }
+ 
++// Fork: a touch on the hide button or its message is theirs, and so is any
++// touch or move shortly after a tap on them.
++function isHideTouch(event) {
++  return isHideControl(event?.target) || Boolean(hideControl?.ignoresTouch());
++}
++
+ function resetIdle(event) {
++  // Fork: returning before stop() leaves the timers alone and keeps the click.
++  if ((event?.type === 'pointerdown' || event?.type === 'touchstart') && isHideTouch(event)) return;
+   const wasVisible = Boolean(overlay);
+   stop();
+   clearTimeout(idleTimer);
+@@ -124,10 +138,12 @@ async function start() {
+ 
+   const currentRun = ++run;
+   try {
++    const dropStored = storedHides();
+     const [payload] = await Promise.all([api.get('/screensaver/photos'), ensureStyle(STYLE)]);
+     if (currentRun !== run) return false;
+     let photos = payload?.data?.photos || [];
+     if (!payload?.data?.enabled || !photos.length) return false;
++    dropStored();
+ 
+     overlay = document.createElement('div');
+     overlay.className = 'photo-screensaver';
+@@ -164,6 +180,21 @@ async function start() {
+       overlay.append(clock);
+       tickClock(clock);
+     }
++    // Fork: hide the photo in front; a tap shows the next one for a full slide.
++    if (payload.data.hideButton) {
++      hideControl = createHideControl({
++        onHide: () => {
++          clearInterval(slideTimer);
++          slideTimer = setInterval(show, slideMs(payload.data));
++          show();
++        },
++      });
++      overlay.classList.add('photo-screensaver--hide');
++      overlay.append(...hideControl.nodes);
++      // No corner before the first photo is there.
++      label.hidden = true;
++      if (clock) clock.hidden = true;
++    }
+     document.body.append(overlay);
+ 
+     let index = Math.floor(Math.random() * photos.length);
+@@ -199,10 +230,12 @@ async function start() {
+     const refill = async () => {
+       refilling = true;
+       try {
++        const dropStored = storedHides();
+         const next = await api.get('/screensaver/photos');
+         if (currentRun !== run || !overlay) return;
+         const fresh = next?.data?.photos || [];
+         if (next?.data?.enabled && fresh.length) {
++          dropStored();
+           photos = fresh;
+           index = 0;
+         } else if (exclusion) {
+@@ -216,24 +249,59 @@ async function start() {
+         refilling = false;
+       }
+     };
++    // Fork: step over hidden photos; they count as shown.
++    const skipHidden = () => {
++      let left = infinite ? photos.length - shown : photos.length;
++      while (left-- > 0 && isHidden(photos[index % photos.length].id)) {
++        index += 1;
++        shown += 1;
++      }
++    };
+     const show = async () => {
+       if (!overlay) return;
++      skipHidden();
+       if (infinite && shown >= photos.length) {
+         // A request slower than one slide keeps the current photo up.
+         if (refilling) return;
+         await refill();
+         if (currentRun !== run || !overlay) return;
++        skipHidden();
++      }
++      // Fork: every photo of the set is hidden - close rather than show one.
++      if (isHidden(photos[index % photos.length].id)) {
++        stop();
++        rearm();
++        return;
+       }
+       markNight();
+       const photo = photos[index++ % photos.length];
+       shown += 1;
+       const current = front;
+       const next = current === image ? backImage : image;
++      const corner = index;
++      const moveText = () => {
++        label.textContent = caption(photo);
++        // Move the only persistent text so the screensaver itself has no fixed
++        // bright pixels that could cause burn-in.
++        label.dataset.position = String(corner % 4);
++        // The clock takes the corner diagonally opposite and moves with the
++        // caption, so the two never meet and no text stays in one place.
++        if (clock) clock.dataset.position = String((corner + 2) % 4);
++      };
+       next.onload = () => {
+         if (currentRun !== run || !overlay) return;
+         next.classList.add('photo-screensaver__front', 'photo-screensaver__visible');
+         current.classList.remove('photo-screensaver__front');
+         front = next;
++        // Fork: with the hide button, text and button move once the photo is
++        // there, so they belong to it and never share a corner.
++        if (hideControl) {
++          moveText();
++          label.hidden = false;
++          if (clock) clock.hidden = false;
++          hideControl.setPosition(corner);
++          hideControl.photoInFront(photo);
++        }
+         // Hidden once the new photo covers it, so its next photo fades in
+         // from nothing rather than from a half-faded old one.
+         setTimeout(() => {
+@@ -241,16 +309,11 @@ async function start() {
+         }, FADE_MS);
+       };
+       next.src = `/api/v1/screensaver/photos/${encodeURIComponent(photo.id)}`;
+-      label.textContent = caption(photo);
+-      // Move the only persistent text so the screensaver itself has no fixed
+-      // bright pixels that could cause burn-in.
+-      label.dataset.position = String(index % 4);
+-      // The clock takes the corner diagonally opposite and moves with the
+-      // caption, so the two never meet and no text stays in one place.
+-      if (clock) clock.dataset.position = String((index + 2) % 4);
++      if (!hideControl) moveText();
+     };
+-    show();
++    // Fork: the timer first - show() may close an overlay with nothing to show.
+     slideTimer = setInterval(show, slideMs(payload.data));
++    show();
+     return true;
+   } catch {
+     // Screensaver is optional; try again after one more idle period, without
+@@ -313,7 +376,9 @@ export async function preview() {
+ for (const eventName of ['pointerdown', 'keydown', 'touchstart', 'wheel']) {
+   window.addEventListener(eventName, resetIdle, { passive: false, capture: true });
+ }
+-window.addEventListener('pointermove', () => {
++window.addEventListener('pointermove', (event) => {
++  // Fork: finger jitter on the hide button must not dismiss.
++  if (isHideTouch(event)) return;
+   const now = Date.now();
+   if (now - lastMove > 1000) { lastMove = now; resetIdle(); }
+ }, { passive: true, capture: true });
+diff --git a/public/styles/screensaver.css b/public/styles/screensaver.css
+index 859cbb84..370bd168 100644
+--- a/public/styles/screensaver.css
++++ b/public/styles/screensaver.css
+@@ -93,6 +93,88 @@
+    portrait photo hard on a landscape screen. */
+ .photo-screensaver--cover img { object-fit: cover; }
+ 
++/* Fork: hide the photo in front (photo-screensaver-hide.js). The button takes
++   the free corner next to the caption, dimmed so it does not draw the eye; the
++   caption leaves room for it. The message sits above the corner row. Both use
++   the caption's plate. */
++.photo-screensaver--hide p[data-position] { max-width: calc(100% - 2.5rem - 48px - 0.75rem); }
++
++.photo-screensaver__hide,
++.photo-screensaver__message {
++  position: absolute;
++  z-index: 2;
++  background: rgb(0 0 0 / 45%);
++  color: #fff;
++}
++
++.photo-screensaver__hide {
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  width: 48px;
++  height: 48px;
++  padding: 0;
++  border: 0;
++  border-radius: 50%;
++  opacity: 0.9;
++  touch-action: manipulation;
++  transition: opacity var(--duration-xl) var(--ease-out), filter var(--duration-xl) var(--ease-out);
++}
++
++.photo-screensaver__hide[data-locked] { opacity: 0.6; }
++
++.photo-screensaver__hide[data-position="0"] { left: 1.25rem; bottom: 1.25rem; }
++.photo-screensaver__hide[data-position="1"] { right: 1.25rem; bottom: 1.25rem; }
++.photo-screensaver__hide[data-position="2"] { right: 1.25rem; top: 1.25rem; }
++.photo-screensaver__hide[data-position="3"] { left: 1.25rem; top: 1.25rem; }
++
++.photo-screensaver__message {
++  left: 50%;
++  bottom: 6rem;
++  transform: translateX(-50%);
++  display: flex;
++  align-items: center;
++  gap: .75rem;
++  width: max-content;
++  max-width: calc(100% - 2.5rem);
++  min-height: 48px;
++  padding: 0 .75rem;
++  border-radius: var(--radius-md);
++  text-shadow: 0 1px 2px #000;
++  transition: filter var(--duration-xl) var(--ease-out);
++}
++
++.photo-screensaver__undo {
++  min-width: 48px;
++  min-height: 48px;
++  padding: 0 .75rem;
++  border: 0;
++  background: none;
++  color: inherit;
++  font: inherit;
++  font-weight: var(--font-weight-semibold);
++  text-decoration: underline;
++  touch-action: manipulation;
++}
++
++.photo-screensaver__message[hidden],
++.photo-screensaver__undo[hidden] { display: none; }
++
++/* A caption on a phone can wrap to three lines; the message stays above it. */
++@media (max-width: 639px) {
++  .photo-screensaver__message { bottom: 8.5rem; }
++}
++
++.photo-screensaver[data-night] .photo-screensaver__hide,
++.photo-screensaver[data-night] .photo-screensaver__message {
++  filter: brightness(var(--screensaver-night-brightness));
++}
++
++@media (prefers-reduced-motion: reduce) {
++  .photo-screensaver__hide,
++  .photo-screensaver__message { transition: none; }
++}
++
+ /* The clock shares the caption's plate and corners (it sits diagonally
+    opposite), and like the caption it is not themed. tabular-nums keeps it from
+    shifting sideways at every minute, as on the overview clock. */
+diff --git a/server/display-scopes.js b/server/display-scopes.js
+index dbe17b89..7178c02b 100644
+--- a/server/display-scopes.js
++++ b/server/display-scopes.js
+@@ -182,6 +182,13 @@ export const DISPLAY_READ_ROUTES = Object.freeze([
+   new RegExp(`^\\/screensaver\\/photos\\/${SCREENSAVER_PHOTO_ID.source.slice(1)}`, 'i'),
+ ]);
+ 
++// Fork: hide a screensaver photo and undo it, only for a display that shows the
++// screensaver. A list of its own: upstream's tests read DISPLAY_WRITE_ROUTES.
++export const DISPLAY_SCREENSAVER_WRITE_ROUTES = Object.freeze(['POST', 'DELETE'].map((method) => Object.freeze({
++  method,
++  pattern: new RegExp(`^\\/screensaver\\/photos\\/${SCREENSAVER_PHOTO_ID.source.slice(1, -1)}\\/hide$`),
++})));
++
+ /**
+  * Was ein Display aus `/preferences` sehen darf.
+  *
+@@ -272,5 +279,9 @@ export function displayMayWrite(method, path) {
+  * nichts zu schreiben hat.
+  */
+ export function displayMayAct(method, path, options = {}) {
+-  return displayMayRead(method, path, options) || displayMayWrite(method, path);
++  return displayMayRead(method, path, options) || displayMayWrite(method, path)
++    // Fork: hide and undo, see DISPLAY_SCREENSAVER_WRITE_ROUTES.
++    || (options.screensaver === true && DISPLAY_SCREENSAVER_WRITE_ROUTES.some(
++      (route) => route.method === String(method || '').toUpperCase() && route.pattern.test(String(path || '')),
++    ));
+ }
+diff --git a/server/routes/screensaver-hide.js b/server/routes/screensaver-hide.js
+new file mode 100644
+index 00000000..7072464d
+--- /dev/null
++++ b/server/routes/screensaver-hide.js
+@@ -0,0 +1,83 @@
++/**
++ * Fork: hide a screensaver photo by putting it into the exclusion album, and
++ * take it out again for a short while (undo). The album is always the
++ * configured one. routes/screensaver.js registers these routes and passes in
++ * its Immich helpers.
++ */
++
++// The browser offers undo for 6 s; the rest covers a slow network.
++const UNDO_WINDOW_MS = 60_000;
++
++export function registerHideRoutes(router, { config, immichUrl, immichFetch, log, uuid, now = Date.now }) {
++  // Photo ID -> end of its undo window. In memory: a restart ends all windows.
++  const undoUntil = new Map();
++
++  /** PUT adds the photo to the album, DELETE removes it; Immich's per-photo result. */
++  async function changeAlbum(cfg, method, id) {
++    const response = await immichFetch(immichUrl(cfg.baseUrl, `/albums/${cfg.excludeAlbumId}/assets`), {
++      method,
++      headers: { 'content-type': 'application/json', 'x-api-key': cfg.apiKey },
++      body: JSON.stringify({ ids: [id] }),
++    });
++    if (!response.ok) throw new Error(`Immich returned ${response.status}`);
++    // A refused photo still comes with a 200.
++    return response.json()?.[0];
++  }
++
++  /** The checks both routes share; answers itself and returns null if one fails. */
++  function ready(req, res) {
++    if (!uuid.test(req.params.id)) {
++      res.status(400).json({ error: 'Invalid photo ID.', code: 400 });
++      return null;
++    }
++    const cfg = config();
++    if (!cfg.enabled) {
++      res.status(404).json({ error: 'Immich is not configured.', code: 404 });
++      return null;
++    }
++    return cfg;
++  }
++
++  router.post('/photos/:id/hide', async (req, res) => {
++    const cfg = ready(req, res);
++    if (!cfg) return;
++    const { id } = req.params;
++    for (const [photo, until] of undoUntil) {
++      if (until <= now()) undoUntil.delete(photo);
++    }
++
++    try {
++      const result = await changeAlbum(cfg, 'PUT', id);
++      // Already in the album: that was an earlier decision, so no undo for it.
++      if (result?.error === 'duplicate') return res.json({ data: { hidden: true, undo: false } });
++      if (!result?.success) throw new Error(`Immich refused the photo (${result?.error || 'no result'})`);
++      undoUntil.set(id, now() + UNDO_WINDOW_MS);
++      res.json({ data: { hidden: true, undo: true } });
++    } catch (error) {
++      log.warn('Could not hide the screensaver photo:', error.message);
++      res.status(502).json({ error: 'Immich could not hide the photo.', code: 502 });
++    }
++  });
++
++  router.delete('/photos/:id/hide', async (req, res) => {
++    const cfg = ready(req, res);
++    if (!cfg) return;
++    const { id } = req.params;
++    if (!(undoUntil.get(id) > now())) {
++      return res.status(409).json({ error: 'Undo is no longer possible.', code: 409 });
++    }
++
++    try {
++      const result = await changeAlbum(cfg, 'DELETE', id);
++      // not_found: the photo is not in the album, which is what undo wants.
++      if (!result?.success && result?.error !== 'not_found') {
++        throw new Error(`Immich refused the photo (${result?.error || 'no result'})`);
++      }
++      undoUntil.delete(id);
++      res.json({ data: { hidden: false } });
++    } catch (error) {
++      log.warn('Could not undo hiding the screensaver photo:', error.message);
++      res.status(502).json({ error: 'Immich could not show the photo again.', code: 502 });
++    }
++  });
++}
+diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
+index adf15a87..62e44411 100644
+--- a/server/routes/screensaver.js
++++ b/server/routes/screensaver.js
+@@ -8,6 +8,7 @@ import { SCREENSAVER_PHOTO_ID } from '../display-scopes.js';
+ import { validateRequest } from '../api/validate-request.ts';
+ import { safeRequest } from '../utils/http.js';
+ import { homeTargetLookup } from '../utils/ssrf.js';
++import { registerHideRoutes } from './screensaver-hide.js';
+ 
+ const router = express.Router();
+ const log = createLogger('Screensaver');
+@@ -254,7 +255,7 @@ router.get('/photos', validateRequest(), async (_req, res) => {
+       }));
+     // Fork: `exclusion` makes the screensaver close when a refill brings nothing.
+     const exclusion = cfg.excludeAlbumId ? { exclusion: true } : {};
+-    res.json({ data: { enabled: true, photos, ...displaySettings(), ...exclusion } });
++    res.json({ data: { enabled: true, photos, ...displaySettings(), ...exclusion, ...(hideButton ? { hideButton } : {}) } });
+   } catch (error) {
+     log.warn('Could not load Immich screensaver photos:', error.message);
+     res.status(502).json({ error: 'Immich is unavailable.', code: 502 });
+@@ -290,6 +291,11 @@ router.get('/photos/:id', validateRequest(), async (req, res) => {
+   }
+ });
+ 
++// Fork: the hide button exists only with an exclusion album and the switch on.
++// Decided once, so the routes and `hideButton` in /photos always agree.
++const hideButton = flagOn('SCREENSAVER_HIDE_BUTTON') && Boolean(config().excludeAlbumId);
++if (hideButton) registerHideRoutes(router, { config, immichUrl, immichFetch, log, uuid: UUID_RE });
++
+ /** True when Immich is configured well enough to serve photos. */
+ export function isScreensaverEnabled() {
+   return config().enabled;
+diff --git a/test/test-fork-screensaver-hide-routes.js b/test/test-fork-screensaver-hide-routes.js
+new file mode 100644
+index 00000000..1a388bfa
+--- /dev/null
++++ b/test/test-fork-screensaver-hide-routes.js
+@@ -0,0 +1,269 @@
++/**
++ * Test: hiding screensaver photos (fork)
++ * Purpose: POST and DELETE /screensaver/photos/:id/hide put a photo into the
++ *          exclusion album and take it out again (undo, 60 s); both routes
++ *          exist only with that album and SCREENSAVER_HIDE_BUTTON on. Immich is
++ *          a stub - no request leaves this machine.
++ * Run: node --test test/test-fork-screensaver-hide-routes.js
++ */
++
++const ALBUM = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
++const OTHER_ALBUM = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
++
++process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-secret';
++process.env.DB_PATH = ':memory:';
++// Read once at import: whether the routes are registered.
++process.env.IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID = ALBUM;
++delete process.env.SCREENSAVER_HIDE_BUTTON;
++delete process.env.IMMICH_SCREENSAVER_ALBUM_ID;
++
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { createServer } from 'node:http';
++import express from 'express';
++
++const { default: screensaverRouter } = await import('../server/routes/screensaver.js');
++const { registerHideRoutes } = await import('../server/routes/screensaver-hide.js');
++const { displayMayAct, SCREENSAVER_PHOTO_ID } = await import('../server/display-scopes.js');
++
++const servers = [];
++async function listen(server) {
++  servers.push(server);
++  await new Promise((r) => { server.listen(0, '127.0.0.1', r); });
++  return `http://127.0.0.1:${server.address().port}`;
++}
++test.after(() => {
++  for (const server of servers) {
++    server.closeAllConnections();
++    server.close();
++  }
++});
++
++function serve(router) {
++  const app = express();
++  app.use(express.json());
++  app.use('/api/v1/screensaver', router);
++  return listen(createServer(app));
++}
++const baseUrl = await serve(screensaverRouter);
++
++// A local stand-in for Immich. `reply` decides what it answers to the next requests.
++let requests = [];
++let reply;
++const immichUrl = await listen(createServer(async (req, res) => {
++  let body = '';
++  for await (const chunk of req) body += chunk;
++  requests.push({ method: req.method, url: req.url, body: body ? JSON.parse(body) : null });
++  res.writeHead(reply.status, { 'content-type': 'application/json' });
++  if (req.url === '/api/search/random') return res.end('[]');
++  return res.end(JSON.stringify([reply.result]));
++}));
++process.env.IMMICH_URL = immichUrl;
++process.env.IMMICH_API_KEY = 'secret-key';
++
++const OK = { status: 200, result: { success: true } };
++const REFUSED = (error) => ({ status: 200, result: { success: false, error } });
++const FORBIDDEN = { status: 403, result: { message: 'secret detail' } };
++
++// The undo window lives as long as the server, so every test uses its own photo.
++let photoCount = 0;
++function nextPhoto() {
++  photoCount += 1;
++  return `11111111-1111-4111-8111-${String(photoCount).padStart(12, '0')}`;
++}
++
++function fresh(answer = OK) {
++  requests = [];
++  reply = answer;
++}
++
++async function call(method, id, { base = baseUrl, body } = {}) {
++  const res = await fetch(`${base}/api/v1/screensaver/photos/${id}/hide`, {
++    method,
++    ...(body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}),
++  });
++  const text = await res.text();
++  return { status: res.status, body: text.startsWith('{') ? JSON.parse(text) : text };
++}
++
++const albumCall = (method, id) => ({ method, url: `/api/albums/${ALBUM}/assets`, body: { ids: [id] } });
++
++test('hide puts the photo into the exclusion album and offers undo', async () => {
++  const id = nextPhoto();
++  fresh();
++  const r = await call('POST', id);
++  assert.equal(r.status, 200);
++  assert.deepEqual(r.body, { data: { hidden: true, undo: true } });
++  assert.deepEqual(requests, [albumCall('PUT', id)]);
++});
++
++test('an album ID from the browser is ignored', async () => {
++  const id = nextPhoto();
++  fresh();
++  await call('POST', id, { body: { albumId: OTHER_ALBUM, ids: [OTHER_ALBUM] } });
++  await call('DELETE', id, { body: { albumId: OTHER_ALBUM } });
++  assert.deepEqual(requests, [albumCall('PUT', id), albumCall('DELETE', id)]);
++});
++
++test('a photo already in the album counts as hidden, without undo', async () => {
++  const id = nextPhoto();
++  fresh(REFUSED('duplicate'));
++  const r = await call('POST', id);
++  assert.equal(r.status, 200);
++  assert.deepEqual(r.body, { data: { hidden: true, undo: false } });
++  fresh();
++  const undo = await call('DELETE', id);
++  assert.equal(undo.status, 409);
++  assert.deepEqual(undo.body, { error: 'Undo is no longer possible.', code: 409 });
++  assert.equal(requests.length, 0);
++});
++
++test('a refusal by Immich is a failure: no undo, nothing from Immich in the answer', async (t) => {
++  const warn = t.mock.method(console, 'warn', () => {});
++  for (const answer of [REFUSED('no_permission'), REFUSED('not_found'), FORBIDDEN]) {
++    const id = nextPhoto();
++    fresh(answer);
++    const r = await call('POST', id);
++    assert.equal(r.status, 502);
++    assert.deepEqual(r.body, { error: 'Immich could not hide the photo.', code: 502 });
++    fresh();
++    assert.equal((await call('DELETE', id)).status, 409);
++    assert.equal(requests.length, 0);
++  }
++  assert.equal(warn.mock.callCount(), 3);
++  assert.doesNotMatch(warn.mock.calls.map((c) => c.arguments.join(' ')).join('\n'), /secret/);
++});
++
++test('undo removes the photo again, once', async () => {
++  const id = nextPhoto();
++  fresh();
++  await call('POST', id);
++  fresh();
++  const r = await call('DELETE', id);
++  assert.equal(r.status, 200);
++  assert.deepEqual(r.body, { data: { hidden: false } });
++  assert.deepEqual(requests, [albumCall('DELETE', id)]);
++  fresh();
++  assert.equal((await call('DELETE', id)).status, 409);
++  assert.equal(requests.length, 0);
++});
++
++test('undo without a hide is not possible', async () => {
++  fresh();
++  assert.equal((await call('DELETE', nextPhoto())).status, 409);
++  assert.equal(requests.length, 0);
++});
++
++test('a failed undo can be tried again', async (t) => {
++  t.mock.method(console, 'warn', () => {});
++  const id = nextPhoto();
++  fresh();
++  await call('POST', id);
++  for (const answer of [FORBIDDEN, REFUSED('no_permission')]) {
++    fresh(answer);
++    const r = await call('DELETE', id);
++    assert.equal(r.status, 502);
++    assert.deepEqual(r.body, { error: 'Immich could not show the photo again.', code: 502 });
++  }
++  fresh();
++  assert.equal((await call('DELETE', id)).status, 200);
++  assert.deepEqual(requests, [albumCall('DELETE', id)]);
++});
++
++test('undo of a photo that is no longer in the album succeeds', async () => {
++  const id = nextPhoto();
++  fresh();
++  await call('POST', id);
++  fresh(REFUSED('not_found'));
++  const r = await call('DELETE', id);
++  assert.equal(r.status, 200);
++  assert.deepEqual(r.body, { data: { hidden: false } });
++});
++
++test('undo is possible for 60 seconds', async () => {
++  let time = 1_000_000;
++  const router = express.Router();
++  registerHideRoutes(router, {
++    config: () => ({ enabled: true, baseUrl: immichUrl, excludeAlbumId: ALBUM }),
++    immichUrl: (base, path) => `${base}/api${path}`,
++    immichFetch: async () => ({ ok: true, status: 200, json: () => [{ success: true }] }),
++    log: { warn() {} },
++    uuid: SCREENSAVER_PHOTO_ID,
++    now: () => time,
++  });
++  const base = await serve(router);
++  const early = nextPhoto();
++  const late = nextPhoto();
++  await call('POST', early, { base });
++  await call('POST', late, { base });
++  time += 59_999;
++  assert.equal((await call('DELETE', early, { base })).status, 200);
++  time += 1;
++  assert.equal((await call('DELETE', late, { base })).status, 409);
++});
++
++test('an ID that is no UUID is refused without a request', async () => {
++  fresh();
++  for (const method of ['POST', 'DELETE']) {
++    const r = await call(method, 'not-a-uuid');
++    assert.equal(r.status, 400);
++    assert.deepEqual(r.body, { error: 'Invalid photo ID.', code: 400 });
++  }
++  assert.equal(requests.length, 0);
++});
++
++test('without a configured Immich both routes answer 404', async (t) => {
++  delete process.env.IMMICH_URL;
++  t.after(() => { process.env.IMMICH_URL = immichUrl; });
++  fresh();
++  for (const method of ['POST', 'DELETE']) {
++    const r = await call(method, nextPhoto());
++    assert.equal(r.status, 404);
++    assert.deepEqual(r.body, { error: 'Immich is not configured.', code: 404 });
++  }
++  assert.equal(requests.length, 0);
++});
++
++test('/photos announces the button while the routes exist', async () => {
++  fresh();
++  const res = await fetch(`${baseUrl}/api/v1/screensaver/photos`);
++  assert.equal((await res.json()).data.hideButton, true);
++});
++
++// The decision is made at import, so each case loads its own copy of the router.
++for (const [name, env] of [
++  ['SCREENSAVER_HIDE_BUTTON=false', { SCREENSAVER_HIDE_BUTTON: 'false' }],
++  ['no exclusion album', { IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID: '' }],
++]) {
++  test(`${name}: no routes and no hideButton field`, async (t) => {
++    const previous = process.env.IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID;
++    Object.assign(process.env, env);
++    t.after(() => {
++      process.env.IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID = previous;
++      delete process.env.SCREENSAVER_HIDE_BUTTON;
++    });
++    const { default: router } = await import(`../server/routes/screensaver.js?${encodeURIComponent(name)}`);
++    const base = await serve(router);
++    fresh();
++    for (const method of ['POST', 'DELETE']) {
++      assert.equal((await call(method, nextPhoto(), { base })).status, 404);
++    }
++    assert.equal(requests.length, 0);
++    const res = await fetch(`${base}/api/v1/screensaver/photos`);
++    assert.equal(res.status, 200);
++    assert.equal('hideButton' in (await res.json()).data, false);
++  });
++}
++
++test('a display with the screensaver on may hide and undo, nothing wider', () => {
++  const path = `/screensaver/photos/${nextPhoto()}/hide`;
++  const on = { screensaver: true };
++  for (const method of ['POST', 'DELETE']) {
++    assert.equal(displayMayAct(method, path, on), true, method);
++    assert.equal(displayMayAct(method, path), false, `${method} without the option`);
++    assert.equal(displayMayAct(method, path, { screensaver: false }), false, `${method} switched off`);
++    assert.equal(displayMayAct(method, `${path}/more`, on), false);
++    assert.equal(displayMayAct(method, '/screensaver/photos/not-a-uuid/hide', on), false);
++  }
++  assert.equal(displayMayAct('PUT', path, on), false);
++});
+diff --git a/test/test-fork-screensaver-hide-ui.js b/test/test-fork-screensaver-hide-ui.js
+new file mode 100644
+index 00000000..84aff177
+--- /dev/null
++++ b/test/test-fork-screensaver-hide-ui.js
+@@ -0,0 +1,764 @@
++/**
++ * Test: hide a photo from the screensaver (fork, browser part)
++ * Purpose: The button hides the photo in front, never one the viewer cannot
++ *          clearly see (lock after a switch), and a tap on it or on its message
++ *          does not close the screensaver, nor does the second tap of a double
++ *          tap. Caption, clock and button move together. Hidden photos are
++ *          stepped over until a set asked for after the server stored the
++ *          hide replaces the current one, the message offers undo only when
++ *          the server does, only the latest action writes it, and a set with
++ *          nothing left closes the screensaver.
++ * Run: node --loader ./test/test-browser-loader.mjs --test test/test-fork-screensaver-hide-ui.js
++ */
++
++import test, { mock } from 'node:test';
++import assert from 'node:assert/strict';
++
++const SLIDE_MS = 20_000;
++const IDLE_MS = 300_000;
++const LOCK_MS = 1_500;
++const MESSAGE_MS = 6_000;
++const GRACE_MS = 1_500;
++const listeners = {};
++const requests = [];
++const writes = [];
++// Every photo asked for, with the image it went into.
++const images = [];
++
++function makeElement(tag) {
++  let src = '';
++  const handlers = {};
++  return {
++    tag,
++    className: '',
++    dataset: {},
++    attributes: {},
++    children: [],
++    hidden: false,
++    textContent: '',
++    classList: { add() {}, remove() {} },
++    get src() { return src; },
++    set src(value) { src = value; images.push(this); },
++    setAttribute(name, value) { this.attributes[name] = String(value); },
++    addEventListener(name, handler) { handlers[name] = handler; },
++    click() { handlers.click(); },
++    append(...nodes) {
++      for (const node of nodes) node.parent = this;
++      this.children.push(...nodes);
++    },
++    closest(selector) {
++      const wanted = selector.split(',').map((part) => part.trim().slice(1));
++      for (let node = this; node; node = node.parent) {
++        if (wanted.includes(node.className)) return node;
++      }
++      return null;
++    },
++    remove() {},
++  };
++}
++
++const body = {
++  children: [],
++  append(node) {
++    this.children.push(node);
++    node.remove = () => { this.children = this.children.filter((child) => child !== node); };
++  },
++};
++
++const flush = () => new Promise((resolve) => setImmediate(resolve));
++const overlays = () => body.children.filter((node) => node.className === 'photo-screensaver');
++const overlay = () => overlays()[0];
++const find = (className) => overlay()?.children.find((node) => node.className === className);
++const button = () => find('photo-screensaver__hide');
++const message = () => find('photo-screensaver__message');
++const messageText = () => message().children[0].textContent;
++const undoButton = () => message().children[1];
++const idOf = (image) => decodeURIComponent(image.src.split('/').pop());
++const shownId = () => idOf(images.at(-1));
++const hidePath = (id) => `/screensaver/photos/${id}/hide`;
++const answer = (ids, extra = {}) => ({
++  data: { enabled: true, hideButton: true, photos: ids.map((id) => ({ id })), ...extra },
++});
++
++function dispatch(type, target) {
++  const event = {
++    type,
++    target,
++    prevented: false,
++    preventDefault() { this.prevented = true; },
++    stopImmediatePropagation() {},
++  };
++  for (const handler of listeners[type]) handler(event);
++  return event;
++}
++// A key closes at any time; a touch is ignored shortly after a tap.
++const gesture = () => dispatch('keydown', body);
++
++mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
++mock.method(Math, 'random', () => 0);
++globalThis.window = {
++  addEventListener: (name, handler) => { (listeners[name] ||= []).push(handler); },
++  yuvomi: { showToast() {} },
++};
++globalThis.document = {
++  documentElement: { dataset: {}, hasAttribute: () => false, getAttribute: () => null, setAttribute() {} },
++  body,
++  hidden: false,
++  createElement: makeElement,
++  createElementNS: (_namespace, tag) => makeElement(tag),
++  addEventListener() {},
++  querySelectorAll: () => [],
++};
++globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
++globalThis.MutationObserver = class { observe() {} };
++const pending = (list, method) => (path, payload) => new Promise((resolve, reject) => {
++  list.push({ method, path, payload, resolve, reject });
++});
++globalThis.__apiStub = {
++  get: pending(requests, 'GET'),
++  post: pending(writes, 'POST'),
++  delete: pending(writes, 'DELETE'),
++};
++
++const component = await import('../public/components/photo-screensaver.js');
++component.armScreensaver();
++
++/** The photo asked for last has loaded and is in front. */
++function load() {
++  images.at(-1).onload();
++}
++
++async function tick(ms) {
++  mock.timers.tick(ms);
++  await flush();
++}
++
++/** Opens the screensaver with this answer; the first photo is not loaded yet. */
++async function open(payload) {
++  gesture();
++  requests.length = 0;
++  writes.length = 0;
++  await tick(IDLE_MS);
++  assert.equal(requests.length, 1, 'the idle start asks for the first set');
++  requests[0].resolve(payload);
++  await flush();
++  assert.ok(overlay(), 'the screensaver is showing');
++}
++
++/** Opens and waits until the button is unlocked on the first photo. */
++async function openReady(payload) {
++  await open(payload);
++  load();
++  await tick(LOCK_MS);
++}
++
++/** A tap as the browser sends it: the pointer events first, then the click. */
++function tap(node) {
++  const down = dispatch('pointerdown', node);
++  dispatch('touchstart', node);
++  node.click();
++  return down;
++}
++
++async function confirm(data = { hidden: true, undo: true }) {
++  writes.at(-1).resolve({ data });
++  await flush();
++}
++
++test('without hideButton in the answer there is no button', async () => {
++  await open({ data: { enabled: true, photos: [{ id: 'n1' }] } });
++  assert.deepEqual(overlay().children.map((node) => node.tag), ['img', 'img', 'p', 'p']);
++  gesture();
++});
++
++test('the button is round-icon only, labelled and out of the tab order', async () => {
++  await openReady(answer(['l1', 'l2']));
++  assert.equal(button().tag, 'button');
++  assert.equal(button().attributes.type, 'button');
++  assert.equal(button().attributes.tabindex, '-1');
++  assert.equal(button().attributes['aria-label'], 'Dieses Foto nicht mehr zeigen');
++  assert.equal(button().children[0].tag, 'svg');
++  assert.equal(message().hidden, true);
++  gesture();
++});
++
++test('English for every language but German', async () => {
++  globalThis.__locale = 'fr-FR';
++  await openReady(answer(['e1', 'e2']));
++  assert.equal(button().attributes['aria-label'], 'Don\'t show this photo again');
++  tap(button());
++  await confirm();
++  assert.equal(messageText(), 'Hidden');
++  assert.equal(undoButton().textContent, 'Undo');
++  delete globalThis.__locale;
++  gesture();
++});
++
++test('the button takes the corner next to the caption, and moves with it', async () => {
++  await openReady(answer(['c1', 'c2', 'c3', 'c4']));
++  const label = overlay().children[2];
++  for (let i = 0; i < 4; i += 1) {
++    assert.equal(Number(button().dataset.position), (Number(label.dataset.position) + 1) % 4);
++    await tick(SLIDE_MS);
++  }
++  gesture();
++});
++
++test('a tap hides the front photo, shows the next one and keeps the overlay', async () => {
++  await openReady(answer(['t1', 't2', 't3'], { infinite: false }));
++  const down = tap(button());
++  assert.equal(down.prevented, false, 'the touch belongs to the button');
++  assert.deepEqual(writes.map((w) => [w.method, w.path, w.payload]), [['POST', hidePath('t1'), {}]]);
++  assert.equal(shownId(), 't2');
++  assert.equal(overlays().length, 1);
++  await tick(IDLE_MS);
++  assert.equal(requests.length, 1, 'no idle timer was armed by the tap');
++  assert.equal(overlays().length, 1);
++  gesture();
++});
++
++test('a finger moving on the button or its icon does not close; a key does', async () => {
++  await openReady(answer(['j1', 'j2']));
++  dispatch('pointermove', button());
++  dispatch('pointermove', button().children[0]);
++  assert.equal(overlays().length, 1);
++  dispatch('keydown', button());
++  assert.equal(overlay(), undefined);
++});
++
++test('a tap while the next photo is still loading hides the visible one', async () => {
++  await openReady(answer(['w1', 'w2', 'w3']));
++  await tick(SLIDE_MS);
++  assert.equal(shownId(), 'w2', 'requested, not loaded');
++  tap(button());
++  assert.equal(writes[0].path, hidePath('w1'));
++  gesture();
++});
++
++test('locked until 1500 ms after a photo came to the front', async () => {
++  await open(answer(['k1', 'k2']));
++  tap(button());
++  assert.equal(writes.length, 0, 'nothing in front yet');
++  load();
++  assert.equal(button().dataset.locked, '');
++  await tick(LOCK_MS - 100);
++  tap(button());
++  assert.equal(writes.length, 0);
++  assert.equal(overlays().length, 1, 'a locked tap does not close');
++  await tick(100);
++  assert.equal(button().dataset.locked, undefined);
++  tap(button());
++  assert.equal(writes.length, 1);
++  gesture();
++});
++
++test('a double tap hides one photo, also when the next one loads at once', async () => {
++  await openReady(answer(['d1', 'd2', 'd3']));
++  tap(button());
++  tap(button());
++  load();
++  await tick(300);
++  tap(button());
++  assert.equal(writes.length, 1);
++  assert.equal(overlays().length, 1);
++  gesture();
++});
++
++test('after a tap the slide timer starts over, and only one runs', async () => {
++  await open(answer(['s1', 's2', 's3'], { infinite: false }));
++  load();
++  await tick(10_000);
++  tap(button());
++  const before = images.length;
++  await tick(SLIDE_MS - 1);
++  assert.equal(images.length, before, 'a full slide for the photo shown by the tap');
++  await tick(1);
++  assert.equal(images.length, before + 1);
++  for (let i = 1; i < IDLE_MS / SLIDE_MS; i += 1) await tick(SLIDE_MS);
++  assert.equal(images.length, before + IDLE_MS / SLIDE_MS);
++  assert.equal(overlays().length, 1);
++  assert.equal(requests.length, 1);
++  gesture();
++});
++
++test('a refill that was requested before the tap is stepped over', async () => {
++  await openReady(answer(['r1']));
++  await tick(SLIDE_MS);
++  assert.equal(requests.length, 2, 'the refill is under way');
++  tap(button());
++  requests[1].resolve(answer(['r1', 'r2']));
++  await flush();
++  assert.equal(shownId(), 'r2');
++  gesture();
++
++  await open(answer(['r1', 'r3']));
++  assert.equal(shownId(), 'r3', 'a new opening set as well');
++  gesture();
++});
++
++test('with the 3rd of 5 hidden the order goes on with the 4th, and the refill follows the 5th', async () => {
++  const ids = ['o1', 'o2', 'o3', 'o4', 'o5'];
++  await open(answer(ids));
++  await tick(SLIDE_MS);
++  await tick(SLIDE_MS);
++  load();
++  await tick(LOCK_MS);
++  tap(button());
++  assert.equal(writes[0].path, hidePath('o3'));
++  assert.equal(shownId(), 'o4');
++  await tick(SLIDE_MS);
++  assert.equal(shownId(), 'o5');
++  assert.equal(requests.length, 1);
++  await tick(SLIDE_MS);
++  assert.equal(requests.length, 2);
++  gesture();
++});
++
++test('a tap next to the button closes the screensaver and sends nothing', async () => {
++  await openReady(answer(['x1', 'x2']));
++  const down = dispatch('pointerdown', overlay().children[0]);
++  assert.equal(down.prevented, true);
++  assert.equal(overlay(), undefined);
++  assert.equal(writes.length, 0);
++});
++
++test('the message appears after the answer, lasts 6 s, and Undo takes back that photo', async () => {
++  await openReady(answer(['u1', 'u2', 'u3']));
++  tap(button());
++  await tick(2_000);
++  assert.equal(message().hidden, true, 'not before the server confirmed');
++  await confirm();
++  assert.equal(message().hidden, false);
++  assert.equal(messageText(), 'Ausgeblendet');
++  assert.equal(undoButton().textContent, 'Rückgängig');
++  await tick(MESSAGE_MS - 1);
++  assert.equal(message().hidden, false);
++  await tick(1);
++  assert.equal(message().hidden, true);
++  gesture();
++
++  await openReady(answer(['u4', 'u5', 'u6']));
++  tap(button());
++  await confirm();
++  await tick(SLIDE_MS / 4);
++  load();
++  dispatch('pointermove', undoButton());
++  const down = tap(undoButton());
++  assert.equal(down.prevented, false);
++  assert.equal(overlays().length, 1);
++  assert.equal(undoButton().hidden, true, 'no second undo while the answer is open');
++  undoButton().click();
++  assert.deepEqual(writes.map((w) => [w.method, w.path]), [['POST', hidePath('u4')], ['DELETE', hidePath('u4')]]);
++  await confirm({ hidden: false });
++  assert.equal(messageText(), 'Wird wieder gezeigt');
++  assert.equal(undoButton().hidden, true);
++  await tick(MESSAGE_MS);
++  assert.equal(message().hidden, true);
++  gesture();
++
++  await open(answer(['u4']));
++  assert.equal(shownId(), 'u4', 'an undone photo may come up again');
++  gesture();
++});
++
++test('a photo stays hidden on this device while its undo is still open', async () => {
++  await openReady(answer(['p1', 'p2']));
++  tap(button());
++  await confirm();
++  tap(undoButton());
++  gesture();
++
++  await open(answer(['p1', 'p2']));
++  assert.equal(shownId(), 'p2');
++  gesture();
++});
++
++test('a new message replaces the old one, and its Undo means the newer photo', async () => {
++  await openReady(answer(['m1', 'm2', 'm3']));
++  tap(button());
++  await confirm();
++  load();
++  await tick(LOCK_MS);
++  tap(button());
++  await tick(MESSAGE_MS - LOCK_MS - 1);
++  await confirm();
++  await tick(MESSAGE_MS - 1);
++  assert.equal(message().hidden, false, 'the 6 s start over');
++  undoButton().click();
++  assert.equal(writes.at(-1).path, hidePath('m2'));
++  gesture();
++});
++
++test('undo: false shows no Undo', async () => {
++  await openReady(answer(['f1', 'f2']));
++  tap(button());
++  await confirm({ hidden: true, undo: false });
++  assert.equal(messageText(), 'Ausgeblendet');
++  assert.equal(undoButton().hidden, true);
++  gesture();
++});
++
++test('a rejected hide shows the failure, and the photo may come up again', async () => {
++  await openReady(answer(['h1', 'h2'], { infinite: false }));
++  tap(button());
++  writes[0].reject(new Error('502'));
++  await flush();
++  assert.equal(messageText(), 'Foto konnte nicht ausgeblendet werden');
++  assert.equal(undoButton().hidden, true);
++  await tick(SLIDE_MS);
++  assert.equal(shownId(), 'h1');
++  gesture();
++});
++
++test('a rejected undo shows the failure, and the photo stays hidden', async () => {
++  await openReady(answer(['g1', 'g2'], { infinite: false }));
++  tap(button());
++  await confirm();
++  tap(undoButton());
++  writes.at(-1).reject(new Error('409'));
++  await flush();
++  assert.equal(messageText(), 'Rückgängig hat nicht geklappt');
++  assert.equal(undoButton().hidden, true);
++  await tick(SLIDE_MS);
++  await tick(SLIDE_MS);
++  assert.equal(shownId(), 'g2', 'g1 is stepped over');
++  gesture();
++
++  await open(answer(['g1', 'g2']));
++  assert.equal(shownId(), 'g1', 'the hide is stored, so a later set may bring it back');
++  gesture();
++});
++
++test('a hidden photo does not return when the set repeats', async () => {
++  await openReady(answer(['q1', 'q2', 'q3'], { infinite: false }));
++  tap(button());
++  const seen = [shownId()];
++  for (let i = 0; i < 4; i += 1) {
++    await tick(SLIDE_MS);
++    seen.push(shownId());
++  }
++  assert.deepEqual(seen, ['q2', 'q3', 'q2', 'q3', 'q2']);
++  gesture();
++});
++
++test('everything hidden: the next set is asked for and shown', async () => {
++  await openReady(answer(['a1']));
++  tap(button());
++  assert.equal(requests.length, 2);
++  requests[1].resolve(answer(['a2']));
++  await flush();
++  assert.equal(shownId(), 'a2');
++  gesture();
++});
++
++test('everything hidden and no other photo to get: the screensaver closes and knocks again', async () => {
++  const outcomes = [
++    ['z1', (request) => request.reject(new Error('down'))],
++    ['z2', (request) => request.resolve(answer(['z2']))],
++    ['z3', (request) => request.resolve(answer([]))],
++  ];
++  for (const [id, settle] of outcomes) {
++    await openReady(answer([id]));
++    tap(button());
++    assert.equal(overlays().length, 1, 'open while the next set is under way');
++    settle(requests[1]);
++    await flush();
++    assert.equal(overlay(), undefined, id);
++    await tick(IDLE_MS);
++    assert.equal(requests.length, 3, 'one more try after an idle period');
++  }
++});
++
++test('everything hidden with infinite: false closes without asking', async () => {
++  await openReady(answer(['y1'], { infinite: false }));
++  tap(button());
++  assert.equal(overlay(), undefined);
++  assert.equal(requests.length, 1);
++});
++
++test('an opening set of hidden photos leaves no slide timer behind', async () => {
++  gesture();
++  requests.length = 0;
++  await tick(IDLE_MS);
++  requests[0].resolve(answer(['y1'], { infinite: false }));
++  await flush();
++  assert.equal(overlay(), undefined);
++
++  await open(answer(['v1', 'v2', 'v3'], { infinite: false }));
++  const before = images.length;
++  await tick(SLIDE_MS);
++  assert.equal(images.length, before + 1);
++  gesture();
++});
++
++test('an answer after the screensaver was closed changes nothing on screen', async () => {
++  await openReady(answer(['b1', 'b2']));
++  tap(button());
++  const closed = message();
++  gesture();
++  await confirm();
++  assert.equal(overlay(), undefined);
++  assert.equal(closed.hidden, true);
++
++  await openReady(answer(['b1', 'b3']));
++  assert.equal(shownId(), 'b1', 'asked for after the confirmed hide: back in the album');
++  tap(button());
++  const failed = message();
++  gesture();
++  writes[0].reject(new Error('502'));
++  await flush();
++  assert.equal(failed.hidden, true);
++  await open(answer(['b3']));
++  assert.equal(shownId(), 'b3', 'the failed hide is forgotten');
++  gesture();
++});
++
++const image = () => overlay().children[0];
++const label = () => overlay().children[2];
++const clock = () => overlay().children[3];
++const corners = () => [label().textContent, label().dataset.position, clock().dataset.position, button()?.dataset.position];
++const places = (ids) => ids.map((id) => ({ id, city: `City ${id}` }));
++
++/** Loads the photo asked for last and waits until button and touch are live again. */
++async function settle() {
++  load();
++  await tick(LOCK_MS);
++}
++
++test('a second tap beside the moved button does not close, for 1500 ms', async () => {
++  for (const [first, second, target] of [['gr1', 'gr2', label], ['gr3', 'gr4', image]]) {
++    await openReady(answer([first, second]));
++    tap(button());
++    load();
++    await tick(300);
++    for (const type of ['pointerdown', 'touchstart', 'pointermove']) {
++      assert.equal(dispatch(type, target()).prevented, false, type);
++      assert.equal(overlays().length, 1, type);
++    }
++    assert.equal(writes.length, 1);
++    await tick(GRACE_MS - 300 - 1);
++    dispatch('pointerdown', target());
++    assert.equal(overlays().length, 1);
++    await tick(101);
++    dispatch('pointerdown', target());
++    assert.equal(overlay(), undefined);
++  }
++});
++
++test('a tap on the locked button does not extend the grace', async () => {
++  await openReady(answer(['ge1', 'ge2']));
++  tap(button());
++  load();
++  await tick(1_000);
++  tap(button());
++  await tick(600);
++  dispatch('pointerdown', image());
++  assert.equal(overlay(), undefined);
++});
++
++test('during the grace a key and the wheel close at once', async () => {
++  for (const [id, type] of [['gk1', 'keydown'], ['gk2', 'wheel']]) {
++    await openReady(answer([id, `${id}b`]));
++    tap(button());
++    dispatch(type, image());
++    assert.equal(overlay(), undefined, type);
++  }
++});
++
++test('a double tap on Undo sends one DELETE and keeps the overlay', async () => {
++  await openReady(answer(['gu1', 'gu2']));
++  tap(button());
++  await settle();
++  await confirm();
++  tap(undoButton());
++  await tick(300);
++  dispatch('pointerdown', image());
++  dispatch('touchstart', image());
++  assert.equal(overlays().length, 1);
++  assert.deepEqual(writes.map((w) => w.method), ['POST', 'DELETE']);
++  gesture();
++});
++
++test('a screensaver opened after closing during the grace has none', async () => {
++  await openReady(answer(['gn1', 'gn2']));
++  tap(button());
++  gesture();
++  const opened = component.preview();
++  requests.at(-1).resolve(answer(['gn3']));
++  await opened;
++  dispatch('touchstart', body);
++  assert.equal(overlay(), undefined);
++});
++
++test('with a hide control, caption, clock and button move together once the photo is there', async () => {
++  await open({ data: { enabled: true, hideButton: true, photos: places(['mv1', 'mv2']) } });
++  assert.deepEqual([label().hidden, clock().hidden, button().hidden], [true, true, true], 'no corner yet');
++  load();
++  assert.deepEqual([label().hidden, clock().hidden, button().hidden], [false, false, false]);
++  assert.deepEqual(corners(), ['City mv1', '1', '3', '2']);
++  await tick(SLIDE_MS);
++  assert.equal(shownId(), 'mv2');
++  assert.deepEqual(corners(), ['City mv1', '1', '3', '2'], 'unchanged while loading');
++  load();
++  assert.deepEqual(corners(), ['City mv2', '2', '0', '3']);
++  gesture();
++});
++
++test('without hideButton caption and clock move when loading starts', async () => {
++  await open({ data: { enabled: true, photos: places(['nb1', 'nb2']) } });
++  assert.deepEqual(corners(), ['City nb1', '1', '3', undefined]);
++  assert.deepEqual([label().hidden, clock().hidden], [false, false]);
++  load();
++  await tick(SLIDE_MS);
++  assert.deepEqual(corners(), ['City nb2', '2', '0', undefined]);
++  gesture();
++});
++
++test('a late answer to an older Undo leaves the newer message alone', async () => {
++  for (const [a, b, c, succeeds] of [['la1', 'la2', 'la3', true], ['la4', 'la5', 'la6', false]]) {
++    await openReady(answer([a, b, c]));
++    tap(button());
++    await confirm();
++    tap(undoButton());
++    const undoA = writes.at(-1);
++    await settle();
++    tap(button());
++    await confirm();
++    if (succeeds) undoA.resolve({ data: { hidden: false } });
++    else undoA.reject(new Error('409'));
++    await flush();
++    assert.equal(messageText(), 'Ausgeblendet');
++    assert.equal(undoButton().hidden, false);
++    undoButton().click();
++    assert.equal(writes.at(-1).path, hidePath(b));
++    gesture();
++
++    await open(answer([a, c]));
++    assert.equal(shownId(), a, succeeds ? 'undone' : 'stored again, so a later set may bring it back');
++    gesture();
++  }
++});
++
++test('a late failure of an older hide leaves the newer message alone', async () => {
++  await openReady(answer(['lh1', 'lh2', 'lh3']));
++  tap(button());
++  const hideA = writes.at(-1);
++  await settle();
++  tap(button());
++  await confirm();
++  hideA.reject(new Error('502'));
++  await flush();
++  assert.equal(messageText(), 'Ausgeblendet');
++  assert.equal(undoButton().hidden, false);
++  gesture();
++
++  await open(answer(['lh1', 'lh3']));
++  assert.equal(shownId(), 'lh1', 'out of the hidden set');
++  gesture();
++});
++
++test('a new hide clears the older message before its own answer', async () => {
++  await openReady(answer(['cl1', 'cl2', 'cl3']));
++  tap(button());
++  await confirm();
++  await settle();
++  tap(button());
++  assert.equal(message().hidden, true);
++  undoButton().click();
++  assert.deepEqual(writes.map((w) => w.method), ['POST', 'POST'], 'its Undo is gone as well');
++  gesture();
++});
++
++/** Goes slide by slide until the next set is asked for. */
++async function untilRefill() {
++  const before = requests.length;
++  for (let i = 0; i < 5 && requests.length === before; i += 1) await tick(SLIDE_MS);
++  assert.equal(requests.length, before + 1, 'the next set is asked for');
++}
++
++async function refillWith(ids, extra) {
++  requests.at(-1).resolve(answer(ids, extra));
++  await flush();
++}
++
++test('a confirmed hide is forgotten by the next set, so the photo can come back', async () => {
++  for (const [a, b, data] of [['cb1', 'cb2', { undo: true }], ['cb3', 'cb4', { undo: false }]]) {
++    await openReady(answer([a, b]));
++    tap(button());
++    await confirm({ hidden: true, ...data });
++    await untilRefill();
++    await refillWith([a]);
++    assert.equal(shownId(), a, 'taken out of the album in Immich');
++    gesture();
++  }
++});
++
++test('a hide unanswered when the refill was asked for counts for that set, not for the next', async () => {
++  await openReady(answer(['ub1', 'ub2']));
++  tap(button());
++  await untilRefill();
++  await confirm();
++  await refillWith(['ub1', 'ub2']);
++  assert.equal(shownId(), 'ub2', 'stepped over');
++  await untilRefill();
++  await refillWith(['ub1']);
++  assert.equal(shownId(), 'ub1');
++  gesture();
++});
++
++test('a confirmed hide is forgotten by a new opening set', async () => {
++  await openReady(answer(['ob1', 'ob2']));
++  tap(button());
++  await confirm();
++  gesture();
++  await open(answer(['ob1', 'ob2']));
++  assert.equal(shownId(), 'ob1');
++  gesture();
++});
++
++test('a hide unanswered when the opening set was asked for counts for that set only', async () => {
++  await openReady(answer(['oc1', 'oc2']));
++  tap(button());
++  const sent = writes.at(-1);
++  gesture();
++  requests.length = 0;
++  await tick(IDLE_MS);
++  sent.resolve({ data: { hidden: true, undo: true } });
++  await flush();
++  await refillWith(['oc1', 'oc2']);
++  assert.equal(shownId(), 'oc2', 'stepped over');
++  await untilRefill();
++  await refillWith(['oc1']);
++  assert.equal(shownId(), 'oc1');
++  gesture();
++});
++
++test('a failed or empty refill forgets nothing', async () => {
++  const failures = [
++    ['nb3', 'nb4', (request) => request.reject(new Error('502'))],
++    ['nb5', 'nb6', (request) => request.resolve(answer([]))],
++  ];
++  for (const [a, b, settleRefill] of failures) {
++    await openReady(answer([a, b]));
++    tap(button());
++    await confirm();
++    await untilRefill();
++    settleRefill(requests.at(-1));
++    await flush();
++    assert.equal(shownId(), b, 'the kept set goes on without the hidden photo');
++    gesture();
++  }
++});
++
++test('a set that arrives while the undo is running leaves the photo hidden', async () => {
++  await openReady(answer(['ru1', 'ru2']));
++  tap(button());
++  await tick(SLIDE_MS - 1_000);
++  await confirm();
++  await tick(1_000);
++  assert.equal(requests.length, 2, 'asked for after the hide was stored');
++  tap(undoButton());
++  await refillWith(['ru1', 'ru3']);
++  assert.equal(shownId(), 'ru3');
++  gesture();
++});

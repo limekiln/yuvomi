@@ -1,0 +1,504 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: limekiln <24456286+limekiln@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:35:20 +0100
+Subject: [PATCH 1/2] feat(screensaver): leave out the photos of one album
+ (IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID)
+
+The random search excludes one Immich album. If the exclusion cannot be applied there is no screensaver, never an unfiltered one.
+---
+ public/components/photo-screensaver.js   |  16 +-
+ server/routes/screensaver.js             |  36 ++++-
+ test/test-fork-screensaver-exclude-ui.js | 162 +++++++++++++++++++++
+ test/test-fork-screensaver-exclude.js    | 177 +++++++++++++++++++++++
+ 4 files changed, 381 insertions(+), 10 deletions(-)
+ create mode 100644 test/test-fork-screensaver-exclude-ui.js
+ create mode 100644 test/test-fork-screensaver-exclude.js
+
+diff --git a/public/components/photo-screensaver.js b/public/components/photo-screensaver.js
+index 0262aabc..3964de0b 100644
+--- a/public/components/photo-screensaver.js
++++ b/public/components/photo-screensaver.js
+@@ -184,9 +184,16 @@ async function start() {
+     // current set has been on screen, the next slide asks the server for a
+     // fresh random set and starts it. No dedup: the new set may repeat photos
+     // of the old one. A failed or empty answer keeps the current set and
+-    // tries again after another full round. SCREENSAVER_INFINITE=false on the
+-    // server (infinite: false) cycles the first set instead, as upstream.
++    // tries again after another full round. With an exclusion album
++    // (exclusion: true) it closes instead: the old set may hold photos that
++    // are excluded by now. SCREENSAVER_INFINITE=false on the server
++    // (infinite: false) cycles the first set instead, as upstream.
+     const infinite = payload.data.infinite !== false;
++    const exclusion = payload.data.exclusion === true;
++    const close = () => {
++      stop();
++      rearm();
++    };
+     let shown = 0;
+     let refilling = false;
+     const refill = async () => {
+@@ -198,9 +205,12 @@ async function start() {
+         if (next?.data?.enabled && fresh.length) {
+           photos = fresh;
+           index = 0;
++        } else if (exclusion) {
++          close();
+         }
+       } catch {
+-        // Keep the current set.
++        // Without an exclusion, keep the current set.
++        if (exclusion && currentRun === run) close();
+       } finally {
+         shown = 0;
+         refilling = false;
+diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
+index b9d1353d..adf15a87 100644
+--- a/server/routes/screensaver.js
++++ b/server/routes/screensaver.js
+@@ -20,10 +20,17 @@ function config() {
+   const baseUrl = String(process.env.IMMICH_URL || cfgGet('immich_url')).trim().replace(/\/+$/, '');
+   const apiKey = String(process.env.IMMICH_API_KEY || cfgGet('immich_api_key')).trim();
+   const albumId = String(process.env.IMMICH_SCREENSAVER_ALBUM_ID || cfgGet('immich_screensaver_album_id')).trim();
++  // Fork: photos of this album are left out; environment only. A value that is
++  // no album ID must not turn into an unfiltered search (excludeInvalid).
++  const exclude = String(process.env.IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID ?? '').trim();
++  const excludeInvalid = Boolean(exclude) && !UUID_RE.test(exclude);
++  if (excludeInvalid) warnOnce('IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID is not an album ID; no screensaver photos until it is fixed or removed.');
+   return {
+     baseUrl,
+     apiKey,
+     albumId: UUID_RE.test(albumId) ? albumId : '',
++    excludeAlbumId: excludeInvalid ? '' : exclude,
++    excludeInvalid,
+     enabled: Boolean(baseUrl && apiKey && /^https?:\/\//i.test(baseUrl)),
+   };
+ }
+@@ -70,6 +77,14 @@ function displaySettings() {
+   };
+ }
+ 
++// Fork: the body of Immich's random search. With an exclusion album it needs
++// `filter`, which leaves trashed photos in unless trashedAt is asked for.
++function searchBody(cfg, size) {
++  if (!cfg.excludeAlbumId) return { size, type: 'IMAGE', ...(cfg.albumId ? { albumIds: [cfg.albumId] } : {}) };
++  const albumIds = { ...(cfg.albumId ? { any: [cfg.albumId] } : {}), none: [cfg.excludeAlbumId] };
++  return { size, filter: { type: { eq: 'IMAGE' }, trashedAt: { eq: null }, albumIds } };
++}
++
+ function cfgSet(key, value) {
+   db.get().prepare(`INSERT INTO sync_config (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+@@ -186,11 +201,15 @@ router.post('/test', requireAdmin, validateRequest(), async (_req, res) => {
+   if (!cfg.enabled) {
+     return res.status(400).json({ error: 'Immich is not configured.', code: 400, reason: 'immich_not_configured' });
+   }
++  // Fork: answered like Immich's own 400 for an album it does not know.
++  if (cfg.excludeInvalid) {
++    return res.status(502).json({ error: 'Immich returned 400.', code: 502, reason: 'immich_http_status', params: { status: 400 } });
++  }
+   try {
+     const response = await immichFetch(immichUrl(cfg.baseUrl, '/search/random'), {
+       method: 'POST',
+       headers: { 'content-type': 'application/json', 'x-api-key': cfg.apiKey },
+-      body: JSON.stringify({ size: 1, type: 'IMAGE', ...(cfg.albumId ? { albumIds: [cfg.albumId] } : {}) }),
++      body: JSON.stringify(searchBody(cfg, 1)),
+     });
+     if (response.status === 401 || response.status === 403) {
+       return res.status(502).json({ error: 'Immich refused the API key.', code: 502, reason: 'immich_api_key_rejected' });
+@@ -214,14 +233,14 @@ router.post('/test', requireAdmin, validateRequest(), async (_req, res) => {
+ router.get('/photos', validateRequest(), async (_req, res) => {
+   const cfg = config();
+   if (!cfg.enabled) return res.json({ data: { enabled: false, photos: [] } });
++  // Fork: an exclusion that cannot be applied shows nothing.
++  if (cfg.excludeInvalid) return res.status(502).json({ error: 'Immich is unavailable.', code: 502 });
+ 
+   try {
+-    const body = { size: 30, type: 'IMAGE' };
+-    if (cfg.albumId) body.albumIds = [cfg.albumId];
+     const response = await immichFetch(immichUrl(cfg.baseUrl, '/search/random'), {
+       method: 'POST',
+       headers: { 'content-type': 'application/json', 'x-api-key': cfg.apiKey },
+-      body: JSON.stringify(body),
++      body: JSON.stringify(searchBody(cfg, 30)),
+     });
+     if (!response.ok) throw new Error(`Immich returned ${response.status}`);
+     const assets = response.json();
+@@ -233,7 +252,9 @@ router.get('/photos', validateRequest(), async (_req, res) => {
+         city: asset.exifInfo?.city || null,
+         country: asset.exifInfo?.country || null,
+       }));
+-    res.json({ data: { enabled: true, photos, ...displaySettings() } });
++    // Fork: `exclusion` makes the screensaver close when a refill brings nothing.
++    const exclusion = cfg.excludeAlbumId ? { exclusion: true } : {};
++    res.json({ data: { enabled: true, photos, ...displaySettings(), ...exclusion } });
+   } catch (error) {
+     log.warn('Could not load Immich screensaver photos:', error.message);
+     res.status(502).json({ error: 'Immich is unavailable.', code: 502 });
+@@ -246,7 +267,8 @@ router.get('/photos', validateRequest(), async (_req, res) => {
+ // Kennung in den Immich-Pfad geht; ein eigener Pruefer hier waere unerreichbar.
+ router.get('/photos/:id', validateRequest(), async (req, res) => {
+   const cfg = config();
+-  if (!cfg.enabled) return res.status(404).end();
++  // Fork: excludeInvalid, so a screensaver already running closes as well.
++  if (!cfg.enabled || cfg.excludeInvalid) return res.status(404).end();
+ 
+   try {
+     // Preview avoids Immich's fullsize redirect, which would additionally require
+@@ -274,5 +296,5 @@ export function isScreensaverEnabled() {
+ }
+ 
+ export const __test = { config, immichUrl, staysOnServer };
+-export const __fork = { displaySettings };
++export const __fork = { displaySettings, searchBody };
+ export default router;
+diff --git a/test/test-fork-screensaver-exclude-ui.js b/test/test-fork-screensaver-exclude-ui.js
+new file mode 100644
+index 00000000..b13c05db
+--- /dev/null
++++ b/test/test-fork-screensaver-exclude-ui.js
+@@ -0,0 +1,162 @@
++/**
++ * Test: the screensaver closes when the exclusion can no longer be applied (fork)
++ * Purpose: With `exclusion: true` in the opening answer, a refill that fails or
++ *          brings no photos closes the screensaver instead of cycling the old
++ *          set for good; it knocks again after one idle period. Without the
++ *          field the set is kept. An answer after the close changes nothing.
++ * Run: node --loader ./test/test-browser-loader.mjs --test test/test-fork-screensaver-exclude-ui.js
++ */
++
++import test, { mock } from 'node:test';
++import assert from 'node:assert/strict';
++
++const SLIDE_MS = 20_000;
++const IDLE_MS = 300_000;
++const listeners = {};
++const requests = [];
++
++// The photo asked for last, whichever image it went into.
++let lastSrc = '';
++
++function makeElement(tag) {
++  let src = '';
++  return {
++    tag,
++    className: '',
++    dataset: {},
++    children: [],
++    classList: { add() {}, remove() {} },
++    get src() { return src; },
++    set src(value) { src = value; lastSrc = value; },
++    setAttribute() {},
++    append(...nodes) { this.children.push(...nodes); },
++    remove() {},
++  };
++}
++
++const body = {
++  children: [],
++  append(node) {
++    this.children.push(node);
++    node.remove = () => { this.children = this.children.filter((child) => child !== node); };
++  },
++};
++
++const flush = () => new Promise((resolve) => setImmediate(resolve));
++const overlay = () => body.children.find((node) => node.className === 'photo-screensaver');
++const shownId = () => decodeURIComponent(lastSrc.split('/').pop());
++const set = (...ids) => ({ data: { enabled: true, photos: ids.map((id) => ({ id })) } });
++const excluding = (...ids) => ({ data: { ...set(...ids).data, exclusion: true } });
++const gesture = () => {
++  for (const handler of listeners.pointerdown) handler({ preventDefault() {}, stopImmediatePropagation() {} });
++};
++
++mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
++mock.method(Math, 'random', () => 0);
++globalThis.window = {
++  addEventListener: (name, handler) => { (listeners[name] ||= []).push(handler); },
++  yuvomi: { showToast() {} },
++};
++const pageRoot = {
++  dataset: {},
++  hasAttribute: () => false,
++  getAttribute: () => null,
++  setAttribute() {},
++};
++globalThis.document = {
++  documentElement: pageRoot,
++  body,
++  hidden: false,
++  createElement: makeElement,
++  addEventListener() {},
++  querySelectorAll: () => [],
++};
++globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
++globalThis.MutationObserver = class { observe() {} };
++globalThis.__apiStub = {
++  get: (path) => new Promise((resolve, reject) => { requests.push({ path, resolve, reject }); }),
++};
++
++const component = await import('../public/components/photo-screensaver.js');
++component.armScreensaver();
++
++async function openWith(photos) {
++  gesture();
++  requests.length = 0;
++  mock.timers.tick(IDLE_MS);
++  assert.equal(requests.length, 1, 'the idle start asks for the first set');
++  requests[0].resolve(photos);
++  await flush();
++  assert.ok(overlay(), 'the screensaver is showing');
++}
++
++async function nextSlide() {
++  mock.timers.tick(SLIDE_MS);
++  await flush();
++}
++
++/** Opens a set of one photo and goes on until the refill is under way. */
++async function openAndRefill(photos) {
++  await openWith(photos);
++  await nextSlide();
++  assert.equal(requests.length, 2, 'the refill is under way');
++}
++
++const failures = [
++  ['a rejected refill', (request) => request.reject(new Error('502'))],
++  ['an empty refill', (request) => request.resolve(excluding())],
++  ['enabled: false', (request) => request.resolve({ data: { enabled: false, photos: [] } })],
++];
++
++for (const [name, settle] of failures) {
++  test(`with the exclusion, ${name} closes and the next start comes after one idle period`, async () => {
++    await openAndRefill(excluding('a1'));
++    settle(requests[1]);
++    await flush();
++    assert.equal(overlay(), undefined);
++    mock.timers.tick(IDLE_MS - 1);
++    assert.equal(requests.length, 2);
++    mock.timers.tick(1);
++    assert.equal(requests.length, 3);
++  });
++
++  test(`without the field, ${name} keeps the set`, async () => {
++    await openAndRefill(set('b1'));
++    settle(requests[1]);
++    await flush();
++    assert.ok(overlay());
++    assert.equal(shownId(), 'b1');
++    gesture();
++  });
++}
++
++test('with the exclusion, a good refill goes on', async () => {
++  await openAndRefill(excluding('g1'));
++  requests[1].resolve(excluding('g2'));
++  await flush();
++  assert.ok(overlay());
++  assert.equal(shownId(), 'g2');
++  gesture();
++});
++
++test('an answer after the screensaver was closed changes nothing', async () => {
++  for (const [name, settle] of failures) {
++    // The idle timer armed by the close is not pushed back.
++    await openAndRefill(excluding('c1'));
++    gesture();
++    mock.timers.tick(IDLE_MS - 1);
++    settle(requests[1]);
++    await flush();
++    mock.timers.tick(1);
++    assert.equal(requests.length, 3, name);
++
++    // Nor is a newer screensaver taken down.
++    await openAndRefill(excluding('c2'));
++    const late = requests[1];
++    await openWith(excluding('c3'));
++    settle(late);
++    await flush();
++    assert.ok(overlay(), name);
++    gesture();
++  }
++});
+diff --git a/test/test-fork-screensaver-exclude.js b/test/test-fork-screensaver-exclude.js
+new file mode 100644
+index 00000000..92b92b90
+--- /dev/null
++++ b/test/test-fork-screensaver-exclude.js
+@@ -0,0 +1,177 @@
++/**
++ * Test: screensaver exclusion album (fork)
++ * Purpose: IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID leaves the photos of one album
++ *          out of the random search; unset or empty, the request is the one
++ *          from before; an exclusion that cannot be applied gives no photos
++ *          and never an unfiltered request. Immich is a stub - no request
++ *          leaves this machine.
++ * Run: node --test test/test-fork-screensaver-exclude.js
++ */
++
++process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-secret';
++process.env.DB_PATH = ':memory:';
++
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { createServer } from 'node:http';
++import express from 'express';
++
++const { default: screensaverRouter } = await import('../server/routes/screensaver.js');
++
++const app = express();
++app.use(express.json());
++app.use((req, _res, next) => {
++  req.authUserId = 1;
++  req.authRole = 'admin';
++  next();
++});
++app.use('/api/v1/screensaver', screensaverRouter);
++const server = app.listen(0, '127.0.0.1');
++const baseUrl = await new Promise((r) => server.on('listening', () => r(`http://127.0.0.1:${server.address().port}`)));
++
++// A local stand-in for Immich that records the request bodies as sent.
++let immichBodies = [];
++let immichStatus = 200;
++const immich = createServer(async (req, res) => {
++  let body = '';
++  for await (const chunk of req) body += chunk;
++  immichBodies.push(body);
++  res.writeHead(immichStatus, { 'content-type': 'application/json' });
++  res.end(JSON.stringify([
++    { id: '11111111-1111-4111-8111-111111111111', localDateTime: '2026-01-01T10:00:00', exifInfo: {} },
++  ]));
++});
++await new Promise((r) => { immich.listen(0, '127.0.0.1', r); });
++test.after(() => {
++  server.close();
++  immich.closeAllConnections();
++  immich.close();
++});
++
++const ALBUM = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
++const EXCLUDED = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
++const ENV_KEYS = ['IMMICH_URL', 'IMMICH_API_KEY', 'IMMICH_SCREENSAVER_ALBUM_ID', 'IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID'];
++const IMMICH = { IMMICH_URL: `http://127.0.0.1:${immich.address().port}`, IMMICH_API_KEY: 'secret-key' };
++
++/** Runs `fn` with exactly these environment values and a fresh stub Immich. */
++async function withEnv(values, fn, status = 200) {
++  const previous = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
++  immichBodies = [];
++  immichStatus = status;
++  for (const key of ENV_KEYS) delete process.env[key];
++  Object.assign(process.env, IMMICH, values);
++  try {
++    return await fn();
++  } finally {
++    for (const [key, value] of Object.entries(previous)) {
++      if (value === undefined) delete process.env[key]; else process.env[key] = value;
++    }
++  }
++}
++
++async function call(path, method = 'GET') {
++  const res = await fetch(`${baseUrl}/api/v1/screensaver${path}`, { method });
++  return { status: res.status, body: await res.json() };
++}
++
++const FILTER = (albumIds) => ({ type: { eq: 'IMAGE' }, trashedAt: { eq: null }, albumIds });
++
++// Empty and spaces only count as unset.
++for (const value of [undefined, '', '   ']) {
++  const env = value === undefined ? {} : { IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID: value };
++  const name = value === undefined ? 'unset' : JSON.stringify(value);
++
++  test(`exclusion ${name}: the requests are byte for byte the old ones`, async () => {
++    for (const [path, method, size] of [['/photos', 'GET', 30], ['/test', 'POST', 1]]) {
++      await withEnv(env, async () => {
++        assert.equal((await call(path, method)).status, 200);
++        assert.deepEqual(immichBodies, [`{"size":${size},"type":"IMAGE"}`]);
++      });
++      await withEnv({ ...env, IMMICH_SCREENSAVER_ALBUM_ID: ALBUM }, async () => {
++        assert.equal((await call(path, method)).status, 200);
++        assert.deepEqual(immichBodies, [`{"size":${size},"type":"IMAGE","albumIds":["${ALBUM}"]}`]);
++      });
++    }
++  });
++}
++
++test('the exclusion album is left out with the filter search', async () => {
++  await withEnv({ IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID: ` ${EXCLUDED} ` }, async () => {
++    const r = await call('/photos');
++    assert.equal(r.status, 200);
++    assert.equal(r.body.data.photos.length, 1);
++    assert.deepEqual(immichBodies.map((b) => JSON.parse(b)), [{ size: 30, filter: FILTER({ none: [EXCLUDED] }) }]);
++  });
++});
++
++test('the chosen album and the exclusion album are combined', async () => {
++  await withEnv({ IMMICH_SCREENSAVER_ALBUM_ID: ALBUM, IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID: EXCLUDED }, async () => {
++    assert.equal((await call('/photos')).status, 200);
++    assert.deepEqual(immichBodies.map((b) => JSON.parse(b)), [{ size: 30, filter: FILTER({ any: [ALBUM], none: [EXCLUDED] }) }]);
++  });
++});
++
++test('the photo answer says so while an exclusion album is set, and only then', async () => {
++  await withEnv({ IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID: EXCLUDED }, async () => {
++    assert.equal((await call('/photos')).body.data.exclusion, true);
++  });
++  for (const env of [{}, { IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID: '   ' }, { IMMICH_SCREENSAVER_ALBUM_ID: ALBUM }]) {
++    await withEnv(env, async () => {
++      assert.equal('exclusion' in (await call('/photos')).body.data, false);
++    });
++  }
++});
++
++test('the connection test uses the same filter', async () => {
++  await withEnv({ IMMICH_SCREENSAVER_ALBUM_ID: ALBUM, IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID: EXCLUDED }, async () => {
++    const r = await call('/test', 'POST');
++    assert.deepEqual(r.body, { data: { ok: true, photoCount: 1 } });
++    assert.deepEqual(immichBodies.map((b) => JSON.parse(b)), [{ size: 1, filter: FILTER({ any: [ALBUM], none: [EXCLUDED] }) }]);
++  });
++});
++
++test('an invalid exclusion ID: no photos, no request, one log line without values', async (t) => {
++  const warn = t.mock.method(console, 'warn', () => {});
++  await withEnv({ IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID: 'not-a-uuid' }, async () => {
++    for (let i = 0; i < 2; i += 1) {
++      const r = await call('/photos');
++      assert.equal(r.status, 502);
++      assert.deepEqual(r.body, { error: 'Immich is unavailable.', code: 502 });
++    }
++    assert.equal(immichBodies.length, 0);
++  });
++  assert.equal(warn.mock.callCount(), 1);
++  const line = warn.mock.calls[0].arguments.join(' ');
++  assert.match(line, /IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID/);
++  assert.doesNotMatch(line, /secret-key|not-a-uuid/);
++});
++
++test('an invalid exclusion ID fails the connection test without a request', async (t) => {
++  t.mock.method(console, 'warn', () => {});
++  await withEnv({ IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID: 'not-a-uuid' }, async () => {
++    const r = await call('/test', 'POST');
++    assert.equal(r.status, 502);
++    assert.equal(r.body.reason, 'immich_http_status');
++    assert.deepEqual(r.body.params, { status: 400 });
++    assert.equal(immichBodies.length, 0);
++  });
++});
++
++test('an invalid exclusion ID also stops the photos of a running screensaver', async (t) => {
++  t.mock.method(console, 'warn', () => {});
++  await withEnv({ IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID: 'not-a-uuid' }, async () => {
++    const res = await fetch(`${baseUrl}/api/v1/screensaver/photos/11111111-1111-4111-8111-111111111111`);
++    assert.equal(res.status, 404);
++    assert.equal(immichBodies.length, 0);
++  });
++});
++
++test('an unknown album (Immich answers 400) gives no photos and no unfiltered retry', async (t) => {
++  t.mock.method(console, 'warn', () => {});
++  await withEnv({ IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID: EXCLUDED }, async () => {
++    const r = await call('/photos');
++    assert.equal(r.status, 502);
++    assert.deepEqual(r.body, { error: 'Immich is unavailable.', code: 502 });
++    assert.equal(immichBodies.length, 1);
++  }, 400);
++});

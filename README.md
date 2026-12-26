@@ -13,8 +13,8 @@ scheme (e.g. What's Up Docker with `^2\.\d+\.\d+$`) keep working. Only
 
 ## Patches
 
-0001–0004 change only the Immich photo screensaver; 0005 changes the CalDAV
-calendar sync; 0006 adds a per-list item memory to the shopping list.
+0001–0004 and 0007–0008 change only the Immich photo screensaver; 0005 changes
+the CalDAV calendar sync; 0006 adds a per-list item memory to the shopping list.
 
 - `0001-screensaver-next-random-set.patch`: once the screensaver has shown
   every photo of its random set, it loads a new random set instead of
@@ -66,6 +66,25 @@ calendar sync; 0006 adds a per-list item memory to the shopping list.
   field `item_memory`, which a client that rejects unknown JSON fields would
   trip on as well). CI runs the first one with the switch off, where it must
   pass.
+- `0007-screensaver-exclude-album.patch`: the screensaver leaves out every
+  photo of one Immich album, whose ID is set in
+  `IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID`. Needs Immich 3.2 or newer (the
+  `filter` of the random search); the API key needs no further permission. If
+  the exclusion cannot be applied (album deleted, invalid ID, Immich refuses),
+  there is no screensaver instead of an unfiltered one, and a running one
+  closes at its next set. Only the photos in the album are left out, not
+  similar shots of a burst or duplicates. Together with "only this album"
+  (`IMMICH_SCREENSAVER_ALBUM_ID`) a shared album also shows photos other
+  people added to it.
+- `0008-screensaver-hide-button.patch`: a button on the screensaver puts the
+  photo in front into that album and offers Undo for a few seconds. Needs 0007
+  with an album set, and `albumAsset.create` and `albumAsset.delete` on the
+  Immich API key. Anyone at the screen can hide photos, paired wall displays
+  included (only while the screensaver is switched on for them); later, take
+  the photo out of the album in Immich. Other devices leave it out from their
+  next set on; with `SCREENSAVER_INFINITE=false` only after the screensaver
+  was closed. While the button is active, upstream suites that compare the
+  routes with the OpenAPI document or pin the photo answer differ by design.
 
 Settings (server environment, e.g. in `.env`; a container restart applies
 them, invalid values fall back to the default and are logged once):
@@ -77,6 +96,8 @@ them, invalid values fall back to the default and are logged once):
 | `SCREENSAVER_INFINITE` | `true` | `false`/`0`/`no`/`off` cycles the first random set until the screensaver closes (upstream behaviour) |
 | `CALDAV_MOVE_ACROSS_ACCOUNTS` | `true` | `false`/`0`/`no`/`off` allows calendar changes only within an event's own account (upstream behaviour) |
 | `SHOPPING_ITEM_MEMORY` | `true` | `false`/`0`/`no`/`off` turns the item memory off: suggestions, categories and routes as upstream's (an existing table stays, unused) |
+| `IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID` | empty | ID of the Immich album whose photos the screensaver leaves out; empty = upstream behaviour. An invalid ID gives no screensaver |
+| `SCREENSAVER_HIDE_BUTTON` | `true` | `false`/`0`/`no`/`off` removes the hide button and its routes; without an exclusion album there is none either |
 
 Devices that ask for reduced motion get no fade in either case.
 
