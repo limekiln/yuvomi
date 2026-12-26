@@ -1,23 +1,23 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 20:39:50 +0100
-Subject: [PATCH] feat(screensaver): no repeats until the library has been
+Subject: [PATCH 9/9] feat(screensaver): no repeats until the library has been
  shown (SCREENSAVER_NO_REPEATS, default on)
 
 ---
- server/routes/screensaver-shown.js       |  75 +++++
+ server/routes/screensaver-shown.js       |  85 ++++++
  server/routes/screensaver.js             |  24 +-
- test/test-fork-screensaver-no-repeats.js | 340 +++++++++++++++++++++++
- 3 files changed, 435 insertions(+), 4 deletions(-)
+ test/test-fork-screensaver-no-repeats.js | 347 +++++++++++++++++++++++
+ 3 files changed, 452 insertions(+), 4 deletions(-)
  create mode 100644 server/routes/screensaver-shown.js
  create mode 100644 test/test-fork-screensaver-no-repeats.js
 
 diff --git a/server/routes/screensaver-shown.js b/server/routes/screensaver-shown.js
 new file mode 100644
-index 00000000..03d841be
+index 00000000..7ea1af48
 --- /dev/null
 +++ b/server/routes/screensaver-shown.js
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,85 @@
 +/**
 + * Fork: which screensaver photos were already shown, so none comes again before
 + * the offered photos run out. The IDs live in memory and in a text file next to
@@ -27,12 +27,16 @@ index 00000000..03d841be
 +import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 +import path from 'node:path';
 +
-+/** Null without a database file: then there is no list file either. */
++/**
++ * Null without a database file: then there is no list file either.
++ * @param {string|undefined} dbPath
++ */
 +export function shownFile(dbPath) {
 +  if (!dbPath || dbPath === ':memory:') return null;
 +  return path.join(path.dirname(dbPath), 'screensaver-shown.txt');
 +}
 +
++/** @param {{ file: string|null, uuid: RegExp, log: { warn: (...args: any[]) => void } }} options */
 +export function createShownPhotos({ file, uuid, log }) {
 +  const shown = new Set();
 +  // Photos Immich has no image for: skipped until the next pass, never written.
@@ -41,11 +45,12 @@ index 00000000..03d841be
 +  let loaded = false;
 +  let needsNewline = false;
 +
++  /** @param {() => void} action */
 +  function onFile(action) {
 +    if (!useFile) return;
 +    try {
 +      action();
-+    } catch (error) {
++    } catch (/** @type {any} */ error) {
 +      useFile = false;
 +      log.warn('Could not use the list of shown screensaver photos; keeping it in memory only:', error.message);
 +    }
@@ -55,10 +60,12 @@ index 00000000..03d841be
 +    if (loaded) return;
 +    loaded = true;
 +    onFile(() => {
++      // onFile() runs this only while there is a file.
++      const listFile = /** @type {string} */ (file);
 +      let text;
 +      try {
-+        text = readFileSync(file, 'utf8');
-+      } catch (error) {
++        text = readFileSync(listFile, 'utf8');
++      } catch (/** @type {any} */ error) {
 +        if (error.code === 'ENOENT') return;
 +        throw error;
 +      }
@@ -68,7 +75,10 @@ index 00000000..03d841be
 +  }
 +
 +  return {
-+    /** When none of the offered photos is left, a new pass starts with them. */
++    /**
++     * When none of the offered photos is left, a new pass starts with them.
++     * @param {any[]} assets
++     */
 +    unseen(assets) {
 +      load();
 +      const left = assets.filter((asset) => !shown.has(asset.id) && !failed.has(asset.id));
@@ -76,25 +86,25 @@ index 00000000..03d841be
 +      shown.clear();
 +      failed.clear();
 +      needsNewline = false;
-+      onFile(() => writeFileSync(file, '', { mode: 0o600 }));
++      onFile(() => writeFileSync(/** @type {string} */ (file), '', { mode: 0o600 }));
 +      return assets;
 +    },
-+    markShown(id) {
++    markShown(/** @type {string} */ id) {
 +      load();
 +      if (shown.has(id)) return;
 +      shown.add(id);
 +      onFile(() => {
-+        appendFileSync(file, `${needsNewline ? '\n' : ''}${id}\n`, { mode: 0o600 });
++        appendFileSync(/** @type {string} */ (file), `${needsNewline ? '\n' : ''}${id}\n`, { mode: 0o600 });
 +        needsNewline = false;
 +      });
 +    },
-+    markFailed(id) {
++    markFailed(/** @type {string} */ id) {
 +      failed.add(id);
 +    },
 +  };
 +}
 diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
-index 62e44411..320058cb 100644
+index ef5573f6..20177ff2 100644
 --- a/server/routes/screensaver.js
 +++ b/server/routes/screensaver.js
 @@ -9,12 +9,18 @@ import { validateRequest } from '../api/validate-request.ts';
@@ -116,7 +126,7 @@ index 62e44411..320058cb 100644
  
  function config() {
    const cfgGet = (key) => db.get().prepare('SELECT value FROM sync_config WHERE key = ?').get(key)?.value || '';
-@@ -238,15 +244,18 @@ router.get('/photos', validateRequest(), async (_req, res) => {
+@@ -244,15 +250,18 @@ router.get('/photos', validateRequest(), async (_req, res) => {
    if (cfg.excludeInvalid) return res.status(502).json({ error: 'Immich is unavailable.', code: 502 });
  
    try {
@@ -138,7 +148,7 @@ index 62e44411..320058cb 100644
        .map((asset) => ({
          id: asset.id,
          takenAt: asset.localDateTime || asset.fileCreatedAt || null,
-@@ -277,14 +286,21 @@ router.get('/photos/:id', validateRequest(), async (req, res) => {
+@@ -283,14 +292,21 @@ router.get('/photos/:id', validateRequest(), async (req, res) => {
      const response = await immichFetch(immichUrl(cfg.baseUrl, `/assets/${req.params.id}/thumbnail?size=preview`), {
        headers: { 'x-api-key': cfg.apiKey },
      });
@@ -163,10 +173,10 @@ index 62e44411..320058cb 100644
      res.status(502).end();
 diff --git a/test/test-fork-screensaver-no-repeats.js b/test/test-fork-screensaver-no-repeats.js
 new file mode 100644
-index 00000000..3b803074
+index 00000000..b42ecbcd
 --- /dev/null
 +++ b/test/test-fork-screensaver-no-repeats.js
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,347 @@
 +/**
 + * Test: screensaver without repeats (fork)
 + * Purpose: a delivered photo is remembered in memory and in a file next to the
@@ -189,6 +199,7 @@ index 00000000..3b803074
 +import test from 'node:test';
 +import assert from 'node:assert/strict';
 +import { createServer } from 'node:http';
++// @ts-expect-error express 5 ships no type declarations (TS7016)
 +import express from 'express';
 +
 +const { default: screensaverRouter } = await import('../server/routes/screensaver.js');
@@ -196,10 +207,10 @@ index 00000000..3b803074
 +const { SCREENSAVER_PHOTO_ID } = await import('../server/display-scopes.js');
 +
 +// Lets a test watch the next request on the server side.
-+let watchResponse = null;
++let watchResponse = /** @type {((res: any) => void) | null} */ (null);
 +const app = express();
 +app.use(express.json());
-+app.use((req, res, next) => {
++app.use((/** @type {any} */ req, /** @type {any} */ res, /** @type {any} */ next) => {
 +  req.authUserId = 1;
 +  req.authRole = 'admin';
 +  watchResponse?.(res);
@@ -207,18 +218,20 @@ index 00000000..3b803074
 +});
 +app.use('/api/v1/screensaver', screensaverRouter);
 +const server = app.listen(0, '127.0.0.1');
-+const baseUrl = await new Promise((r) => server.on('listening', () => r(`http://127.0.0.1:${server.address().port}`)));
++const baseUrl = await new Promise((r) => server.on('listening', () => r(`http://127.0.0.1:${/** @type {import('node:net').AddressInfo} */ (server.address()).port}`)));
 +
 +// A local stand-in for Immich: the random search and the thumbnails.
++/** @type {any[]} */
 +let searchBodies = [];
++/** @type {string[]} */
 +let offered = [];
 +let searchStatus = 200;
 +/** Thumbnail answers that differ from a JPEG, by photo ID. */
-+const thumbnails = new Map();
++const thumbnails = /** @type {Map<string, any>} */ (new Map());
 +const immich = createServer(async (req, res) => {
-+  const thumbnail = /^\/api\/assets\/([^/]+)\/thumbnail/.exec(req.url);
++  const thumbnail = /^\/api\/assets\/([^/]+)\/thumbnail/.exec(/** @type {string} */ (req.url));
 +  if (thumbnail) {
-+    const answer = thumbnails.get(thumbnail[1]) ?? {};
++    const answer = thumbnails.get(/** @type {string} */ (thumbnail[1])) ?? {};
 +    await answer.hold?.();
 +    if (answer.drop) return req.socket.destroy();
 +    res.writeHead(answer.status ?? 200, { 'content-type': answer.type ?? 'image/jpeg' });
@@ -230,7 +243,7 @@ index 00000000..3b803074
 +  res.writeHead(searchStatus, { 'content-type': 'application/json' });
 +  return res.end(JSON.stringify(offered.map((id) => ({ id, exifInfo: {} }))));
 +});
-+await new Promise((r) => { immich.listen(0, '127.0.0.1', r); });
++await new Promise((r) => { immich.listen(0, '127.0.0.1', () => r(null)); });
 +test.after(() => {
 +  server.close();
 +  immich.closeAllConnections();
@@ -238,7 +251,7 @@ index 00000000..3b803074
 +  rmSync(folder, { recursive: true, force: true });
 +});
 +
-+process.env.IMMICH_URL = `http://127.0.0.1:${immich.address().port}`;
++process.env.IMMICH_URL = `http://127.0.0.1:${/** @type {import('node:net').AddressInfo} */ (immich.address()).port}`;
 +process.env.IMMICH_API_KEY = 'secret-key';
 +delete process.env.IMMICH_SCREENSAVER_ALBUM_ID;
 +delete process.env.IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID;
@@ -249,7 +262,7 @@ index 00000000..3b803074
 +
 +// The router has one list for the whole file, so every case takes new IDs.
 +let lastId = 0;
-+const newIds = (count) => Array.from({ length: count }, () => {
++const newIds = (/** @type {any} */ count) => Array.from({ length: count }, () => {
 +  lastId += 1;
 +  return `00000000-0000-4000-8000-${String(lastId).padStart(12, '0')}`;
 +});
@@ -257,7 +270,7 @@ index 00000000..3b803074
 +function lines(file = LIST) {
 +  try {
 +    return readFileSync(file, 'utf8').split('\n').filter(Boolean);
-+  } catch (error) {
++  } catch (/** @type {any} */ error) {
 +    if (error.code === 'ENOENT') return [];
 +    throw error;
 +  }
@@ -266,16 +279,16 @@ index 00000000..3b803074
 +async function photos() {
 +  const res = await fetch(`${baseUrl}/api/v1/screensaver/photos`);
 +  assert.equal(res.status, 200);
-+  return (await res.json()).data.photos.map((photo) => photo.id);
++  return (await res.json()).data.photos.map((/** @type {any} */ photo) => photo.id);
 +}
 +
-+async function fetchPhoto(id) {
++async function fetchPhoto(/** @type {any} */ id) {
 +  const res = await fetch(`${baseUrl}/api/v1/screensaver/photos/${id}`);
 +  await res.arrayBuffer();
 +  return res.status;
 +}
 +
-+async function withEnv(name, value, fn) {
++async function withEnv(/** @type {string} */ name, /** @type {any} */ value, /** @type {any} */ fn) {
 +  process.env[name] = value;
 +  try {
 +    return await fn();
@@ -284,10 +297,10 @@ index 00000000..3b803074
 +  }
 +}
 +
-+const list = (file, log = { warn: () => assert.fail('unexpected log line') }) =>
++const list = (/** @type {string} */ file, /** @type {{ warn: (...args: any[]) => void }} */ log = { warn: () => assert.fail('unexpected log line') }) =>
 +  createShownPhotos({ file, uuid: SCREENSAVER_PHOTO_ID, log });
-+const assets = (ids) => ids.map((id) => ({ id }));
-+const unseenIds = (shown, ids) => shown.unseen(assets(ids)).map((asset) => asset.id);
++const assets = (/** @type {any} */ ids) => ids.map((/** @type {any} */ id) => ({ id }));
++const unseenIds = (/** @type {any} */ shown, /** @type {any} */ ids) => shown.unseen(assets(ids)).map((/** @type {any} */ asset) => asset.id);
 +
 +test('the list lies next to the database, and nowhere without a database file', () => {
 +  assert.equal(shownFile('/data/yuvomi.db'), '/data/screensaver-shown.txt');
@@ -382,11 +395,15 @@ index 00000000..3b803074
 +test('a photo for a client that is gone is not recorded', async () => {
 +  const [id] = newIds(1);
 +  const before = lines();
++  /** @type {any} */
 +  let release;
++  /** @type {any} */
 +  let asked;
 +  const atImmich = new Promise((r) => { asked = r; });
 +  thumbnails.set(id, { hold: () => new Promise((r) => { release = r; asked(); }) });
++  /** @type {any} */
 +  let closed;
++  /** @type {any} */
 +  let sent;
 +  const clientGone = new Promise((r) => { closed = r; });
 +  const answered = new Promise((r) => { sent = r; });
@@ -394,7 +411,7 @@ index 00000000..3b803074
 +    watchResponse = null;
 +    res.on('close', closed);
 +    const send = res.send.bind(res);
-+    res.send = (body) => { const result = send(body); setImmediate(sent); return result; };
++    res.send = (/** @type {any} */ body) => { const result = send(body); setImmediate(sent); return result; };
 +  };
 +  const abort = new AbortController();
 +  const request = fetch(`${baseUrl}/api/v1/screensaver/photos/${id}`, { signal: abort.signal });

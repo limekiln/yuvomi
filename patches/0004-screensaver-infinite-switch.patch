@@ -1,24 +1,24 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 22:10:37 +0100
-Subject: [PATCH 4/6] feat(screensaver): SCREENSAVER_INFINITE switches the next
+Subject: [PATCH 4/9] feat(screensaver): SCREENSAVER_INFINITE switches the next
  random set (default on)
 
 false cycles the first set until the screensaver closes, as upstream.
 The server sends infinite with the photo list; an answer without it
 keeps loading new sets.
 ---
- public/components/photo-screensaver.js |  6 ++++--
- server/routes/screensaver.js           | 18 ++++++++++++-----
+ public/components/photo-screensaver.ts |  6 ++++--
+ server/routes/screensaver.js           | 19 +++++++++++++-----
  test/test-screensaver-display-route.js | 24 +++++++++++++++++++++--
  test/test-screensaver-refill.js        | 27 +++++++++++++++++++++++++-
- 4 files changed, 65 insertions(+), 10 deletions(-)
+ 4 files changed, 66 insertions(+), 10 deletions(-)
 
-diff --git a/public/components/photo-screensaver.js b/public/components/photo-screensaver.js
-index f8d7061a..0262aabc 100644
---- a/public/components/photo-screensaver.js
-+++ b/public/components/photo-screensaver.js
-@@ -184,7 +184,9 @@ async function start() {
+diff --git a/public/components/photo-screensaver.ts b/public/components/photo-screensaver.ts
+index 3c7e3b9a..c20f22d3 100644
+--- a/public/components/photo-screensaver.ts
++++ b/public/components/photo-screensaver.ts
+@@ -192,7 +192,9 @@ async function start(): Promise<boolean> {
      // current set has been on screen, the next slide asks the server for a
      // fresh random set and starts it. No dedup: the new set may repeat photos
      // of the old one. A failed or empty answer keeps the current set and
@@ -29,7 +29,7 @@ index f8d7061a..0262aabc 100644
      let shown = 0;
      let refilling = false;
      const refill = async () => {
-@@ -206,7 +208,7 @@ async function start() {
+@@ -214,7 +216,7 @@ async function start(): Promise<boolean> {
      };
      const show = async () => {
        if (!overlay) return;
@@ -39,10 +39,10 @@ index f8d7061a..0262aabc 100644
          if (refilling) return;
          await refill();
 diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
-index 7e10f179..b9d1353d 100644
+index a8d5e0b3..cd2253de 100644
 --- a/server/routes/screensaver.js
 +++ b/server/routes/screensaver.js
-@@ -49,17 +49,25 @@ function slideSeconds() {
+@@ -50,17 +50,26 @@ function slideSeconds() {
    return SLIDE_SECONDS_DEFAULT;
  }
  
@@ -51,6 +51,7 @@ index 7e10f179..b9d1353d 100644
 -  const raw = String(process.env.SCREENSAVER_CROSSFADE ?? '').trim().toLowerCase();
 +// A switch that is on unless set to false/0/no/off. Anything unclear keeps
 +// it on and is logged once.
++/** @param {string} name */
 +function flagOn(name) {
 +  const raw = String(process.env[name] ?? '').trim().toLowerCase();
    if (!raw || ['true', '1', 'yes', 'on'].includes(raw)) return true;
@@ -74,7 +75,7 @@ index 7e10f179..b9d1353d 100644
  
  function cfgSet(key, value) {
 diff --git a/test/test-screensaver-display-route.js b/test/test-screensaver-display-route.js
-index e39e7aeb..40a65fe3 100644
+index f75bb7c5..c28e98b1 100644
 --- a/test/test-screensaver-display-route.js
 +++ b/test/test-screensaver-display-route.js
 @@ -1,6 +1,7 @@
@@ -86,16 +87,16 @@ index e39e7aeb..40a65fe3 100644
   *          browser with the photo list,
   *          an invalid value falls back to the default instead of breaking the
   *          screensaver, and the answer of an unconfigured server stays as it
-@@ -45,7 +46,7 @@ test.after(() => {
+@@ -47,7 +48,7 @@ test.after(() => {
    immich.close();
  });
  
 -const ENV_KEYS = ['IMMICH_URL', 'IMMICH_API_KEY', 'IMMICH_SCREENSAVER_ALBUM_ID', 'SCREENSAVER_SLIDE_SECONDS', 'SCREENSAVER_CROSSFADE'];
 +const ENV_KEYS = ['IMMICH_URL', 'IMMICH_API_KEY', 'IMMICH_SCREENSAVER_ALBUM_ID', 'SCREENSAVER_SLIDE_SECONDS', 'SCREENSAVER_CROSSFADE', 'SCREENSAVER_INFINITE'];
  
- /** Runs `fn` with exactly these environment values and a stub Immich. */
- async function withEnv(values, fn) {
-@@ -78,6 +79,7 @@ test('the photo list carries the slide interval, 30 s by default', async () => {
+ /**
+  * Runs `fn` with exactly these environment values and a stub Immich.
+@@ -84,6 +85,7 @@ test('the photo list carries the slide interval, 30 s by default', async () => {
      assert.equal(r.body.data.photos.length, 1);
      assert.equal(r.body.data.slideSeconds, 30);
      assert.equal(r.body.data.crossfade, true);
@@ -103,7 +104,7 @@ index e39e7aeb..40a65fe3 100644
    });
  });
  
-@@ -117,6 +119,24 @@ test('SCREENSAVER_CROSSFADE switches the fade off, anything unclear keeps it on'
+@@ -123,6 +125,24 @@ test('SCREENSAVER_CROSSFADE switches the fade off, anything unclear keeps it on'
    }
  });
  
@@ -126,10 +127,10 @@ index e39e7aeb..40a65fe3 100644
 +});
 +
  test('an unconfigured server answers exactly as upstream', async () => {
-   await withEnv({ SCREENSAVER_SLIDE_SECONDS: '45' }, async (immichCalls) => {
+   await withEnv({ SCREENSAVER_SLIDE_SECONDS: '45' }, async (/** @type {any[]} */ immichCalls) => {
      const r = await photos();
 diff --git a/test/test-screensaver-refill.js b/test/test-screensaver-refill.js
-index 682653a5..eb44e1b6 100644
+index 812cc2c1..5071dba8 100644
 --- a/test/test-screensaver-refill.js
 +++ b/test/test-screensaver-refill.js
 @@ -2,7 +2,8 @@
@@ -142,7 +143,7 @@ index 682653a5..eb44e1b6 100644
   *          again after another full round. An answer that arrives after the
   *          screensaver was dismissed changes nothing.
   * Run: node --loader ./test/test-browser-loader.mjs --test test/test-screensaver-refill.js
-@@ -173,3 +174,27 @@ test('an answer that arrives after the screensaver was dismissed changes nothing
+@@ -180,3 +181,27 @@ test('an answer that arrives after the screensaver was dismissed changes nothing
    assert.equal(shownId(), 'n1', 'the next start begins with its own set');
    gesture();
  });

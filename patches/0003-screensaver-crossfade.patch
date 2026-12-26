@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 20:47:57 +0100
-Subject: [PATCH 3/6] feat(screensaver): crossfade between photos,
+Subject: [PATCH 3/9] feat(screensaver): crossfade between photos,
  SCREENSAVER_CROSSFADE (default on)
 
 Two stacked images: the next photo loads behind the current one and
@@ -9,7 +9,7 @@ comes to the front once loaded, fading in over it (1.2 s, the existing
 transition). SCREENSAVER_CROSSFADE=false switches at once instead. In
 both modes the current photo stays up until the next one has loaded.
 ---
- public/components/photo-screensaver.js | 33 +++++++--
+ public/components/photo-screensaver.ts | 33 +++++++--
  public/styles/screensaver.css          | 21 ++++++
  server/routes/screensaver.js           | 11 ++-
  test/test-screensaver-display-route.js | 22 +++++-
@@ -17,11 +17,11 @@ both modes the current photo stays up until the next one has loaded.
  test/test-screensaver-refill.js        |  8 ++-
  6 files changed, 179 insertions(+), 8 deletions(-)
 
-diff --git a/public/components/photo-screensaver.js b/public/components/photo-screensaver.js
-index 89e2f3d6..f8d7061a 100644
---- a/public/components/photo-screensaver.js
-+++ b/public/components/photo-screensaver.js
-@@ -27,6 +27,11 @@ function slideMs(data) {
+diff --git a/public/components/photo-screensaver.ts b/public/components/photo-screensaver.ts
+index 36026c9b..3c7e3b9a 100644
+--- a/public/components/photo-screensaver.ts
++++ b/public/components/photo-screensaver.ts
+@@ -27,6 +27,11 @@ function slideMs(data: { slideSeconds?: unknown } | undefined): number {
    const seconds = Number(data?.slideSeconds);
    return Number.isInteger(seconds) && seconds >= 5 && seconds <= 3600 ? seconds * 1000 : SLIDE_MS;
  }
@@ -31,9 +31,9 @@ index 89e2f3d6..f8d7061a 100644
 +// slide. If the next photo comes first anyway, the guard in show() keeps it.
 +const FADE_MS = 3_000;
  
- let idleTimer;
- let slideTimer;
-@@ -141,8 +146,17 @@ async function start() {
+ type Timer = ReturnType<typeof setTimeout> | undefined;
+ type Photo = { id: string; takenAt?: string | null; city?: string | null; country?: string | null };
+@@ -149,8 +154,17 @@ async function start(): Promise<boolean> {
        stop();
        rearm();
      };
@@ -49,10 +49,10 @@ index 89e2f3d6..f8d7061a 100644
      const label = document.createElement('p');
 -    overlay.append(image, label);
 +    overlay.append(image, backImage, label);
-     let clock = null;
+     let clock: HTMLParagraphElement | null = null;
      if (isScreensaverClockOn()) {
        clock = document.createElement('p');
-@@ -201,9 +215,20 @@ async function start() {
+@@ -209,9 +223,20 @@ async function start(): Promise<boolean> {
        markNight();
        const photo = photos[index++ % photos.length];
        shown += 1;
@@ -77,14 +77,14 @@ index 89e2f3d6..f8d7061a 100644
        // Move the only persistent text so the screensaver itself has no fixed
        // bright pixels that could cause burn-in.
 diff --git a/public/styles/screensaver.css b/public/styles/screensaver.css
-index 535f2dfc..859cbb84 100644
+index 1a8f5843..b4662110 100644
 --- a/public/styles/screensaver.css
 +++ b/public/styles/screensaver.css
 @@ -27,6 +27,27 @@
  
  .photo-screensaver img.photo-screensaver__visible { opacity: 1; }
  
-+/* CROSSFADE (fork, photo-screensaver.js). Two images on top of each other:
++/* CROSSFADE (fork, photo-screensaver.ts). Two images on top of each other:
 +   the one with `__front` fades in over the other. The black background makes
 +   each image cover the whole screen, so a narrower photo does not show the
 +   previous one at its sides. The texts stay above both. Without the fade
@@ -102,17 +102,17 @@ index 535f2dfc..859cbb84 100644
 +.photo-screensaver p { z-index: 2; }
 +
 +@media (prefers-reduced-motion: no-preference) {
-+  .photo-screensaver.photo-screensaver--no-fade img { transition: filter 2s ease; }
++  .photo-screensaver.photo-screensaver--no-fade img { transition-property: visibility, filter; }
 +}
 +
  .photo-screensaver p {
    position: absolute;
    margin: 0;
 diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
-index 313fef75..7e10f179 100644
+index 161a21ce..a8d5e0b3 100644
 --- a/server/routes/screensaver.js
 +++ b/server/routes/screensaver.js
-@@ -49,8 +49,17 @@ function slideSeconds() {
+@@ -50,8 +50,17 @@ function slideSeconds() {
    return SLIDE_SECONDS_DEFAULT;
  }
  
@@ -132,7 +132,7 @@ index 313fef75..7e10f179 100644
  
  function cfgSet(key, value) {
 diff --git a/test/test-screensaver-display-route.js b/test/test-screensaver-display-route.js
-index f2c279b4..e39e7aeb 100644
+index 31bb60bb..f75bb7c5 100644
 --- a/test/test-screensaver-display-route.js
 +++ b/test/test-screensaver-display-route.js
 @@ -1,6 +1,7 @@
@@ -144,16 +144,16 @@ index f2c279b4..e39e7aeb 100644
   *          an invalid value falls back to the default instead of breaking the
   *          screensaver, and the answer of an unconfigured server stays as it
   *          was. Immich is a stub - no request leaves this machine.
-@@ -44,7 +45,7 @@ test.after(() => {
+@@ -46,7 +47,7 @@ test.after(() => {
    immich.close();
  });
  
 -const ENV_KEYS = ['IMMICH_URL', 'IMMICH_API_KEY', 'IMMICH_SCREENSAVER_ALBUM_ID', 'SCREENSAVER_SLIDE_SECONDS'];
 +const ENV_KEYS = ['IMMICH_URL', 'IMMICH_API_KEY', 'IMMICH_SCREENSAVER_ALBUM_ID', 'SCREENSAVER_SLIDE_SECONDS', 'SCREENSAVER_CROSSFADE'];
  
- /** Runs `fn` with exactly these environment values and a stub Immich. */
- async function withEnv(values, fn) {
-@@ -76,6 +77,7 @@ test('the photo list carries the slide interval, 30 s by default', async () => {
+ /**
+  * Runs `fn` with exactly these environment values and a stub Immich.
+@@ -82,6 +83,7 @@ test('the photo list carries the slide interval, 30 s by default', async () => {
      assert.equal(r.body.data.enabled, true);
      assert.equal(r.body.data.photos.length, 1);
      assert.equal(r.body.data.slideSeconds, 30);
@@ -161,7 +161,7 @@ index f2c279b4..e39e7aeb 100644
    });
  });
  
-@@ -99,6 +101,22 @@ test('an invalid interval falls back to 30 s', async () => {
+@@ -105,6 +107,22 @@ test('an invalid interval falls back to 30 s', async () => {
    }
  });
  
@@ -182,10 +182,10 @@ index f2c279b4..e39e7aeb 100644
 +});
 +
  test('an unconfigured server answers exactly as upstream', async () => {
-   await withEnv({ SCREENSAVER_SLIDE_SECONDS: '45' }, async (immichCalls) => {
+   await withEnv({ SCREENSAVER_SLIDE_SECONDS: '45' }, async (/** @type {any[]} */ immichCalls) => {
      const r = await photos();
 diff --git a/test/test-screensaver-display.js b/test/test-screensaver-display.js
-index 829ec1c4..4b77c522 100644
+index 7added71..65b411ad 100644
 --- a/test/test-screensaver-display.js
 +++ b/test/test-screensaver-display.js
 @@ -3,11 +3,15 @@
@@ -203,21 +203,21 @@ index 829ec1c4..4b77c522 100644
 +import { readFileSync } from 'node:fs';
  
  const IDLE_MS = 300_000;
- const listeners = {};
-@@ -31,6 +35,7 @@ function makeElement(tag) {
+ /** @type {Record<string, Function[]>} */
+@@ -37,6 +41,7 @@ function makeElement(tag) {
      get src() { return src; },
      set src(value) { src = value; srcSets += 1; },
      setAttribute() {},
-+    has: (...names) => names.every((name) => classes.has(name)),
-     append(...nodes) { this.children.push(...nodes); },
++    has: (/** @type {string[]} */ ...names) => names.every((name) => classes.has(name)),
+     append(/** @type {any[]} */ ...nodes) { this.children.push(...nodes); },
      remove() {},
    };
-@@ -115,3 +120,90 @@ test('an unusable interval keeps 20 seconds as well', async () => {
+@@ -123,3 +128,90 @@ test('an unusable interval keeps 20 seconds as well', async () => {
      gesture();
    }
  });
 +
-+const imagesOf = (node) => node.children.filter((child) => child.tag === 'img');
++const imagesOf = (/** @type {any} */ node) => node.children.filter((/** @type {any} */ child) => child.tag === 'img');
 +const FRONT = 'photo-screensaver__front';
 +const VISIBLE = 'photo-screensaver__visible';
 +
@@ -294,7 +294,7 @@ index 829ec1c4..4b77c522 100644
 +  assert.match(css, /\.photo-screensaver img \{\s*position: absolute;\s*inset: 0;\s*background: #000;\s*\}/);
 +  assert.match(css, /\.photo-screensaver img\.photo-screensaver__front \{ z-index: 1; \}/);
 +  assert.match(css, /\.photo-screensaver p \{ z-index: 2; \}/);
-+  assert.match(css, /prefers-reduced-motion: no-preference\) \{\s*\.photo-screensaver\.photo-screensaver--no-fade img \{ transition: filter 2s ease; \}/);
++  assert.match(css, /prefers-reduced-motion: no-preference\) \{\s*\.photo-screensaver\.photo-screensaver--no-fade img \{ transition-property: visibility, filter; \}/);
 +  // Inside upstream's layer (since 2.98): an unlayered rule would win over
 +  // every layered one, whatever its specificity.
 +  const layer = css.indexOf('@layer legacy {');
@@ -304,16 +304,20 @@ index 829ec1c4..4b77c522 100644
 +  }
 +});
 diff --git a/test/test-screensaver-refill.js b/test/test-screensaver-refill.js
-index 1da4a408..682653a5 100644
+index c39f5e12..812cc2c1 100644
 --- a/test/test-screensaver-refill.js
 +++ b/test/test-screensaver-refill.js
-@@ -16,13 +16,19 @@ const IDLE_MS = 300_000;
- const listeners = {};
+@@ -18,17 +18,23 @@ const listeners = {};
+ /** @type {any[]} */
  const requests = [];
  
 +// The photo asked for last, whichever image it went into.
 +let lastSrc = '';
 +
+ /**
+  * @param {string} tag
+  * @returns {any}
+  */
  function makeElement(tag) {
 +  let src = '';
    return {
@@ -325,14 +329,14 @@ index 1da4a408..682653a5 100644
 +    get src() { return src; },
 +    set src(value) { src = value; lastSrc = value; },
      setAttribute() {},
-     append(...nodes) { this.children.push(...nodes); },
+     append(/** @type {any[]} */ ...nodes) { this.children.push(...nodes); },
      remove() {},
-@@ -39,7 +45,7 @@ const body = {
+@@ -45,7 +51,7 @@ const body = {
  
  const flush = () => new Promise((resolve) => setImmediate(resolve));
  const overlay = () => body.children.find((node) => node.className === 'photo-screensaver');
--const shownId = () => decodeURIComponent(overlay().children.find((node) => node.tag === 'img').src.split('/').pop());
-+const shownId = () => decodeURIComponent(lastSrc.split('/').pop());
- const set = (...ids) => ({ data: { enabled: true, photos: ids.map((id) => ({ id })) } });
+-const shownId = () => decodeURIComponent(overlay().children.find((/** @type {any} */ node) => node.tag === 'img').src.split('/').pop());
++const shownId = () => decodeURIComponent(/** @type {string} */ (lastSrc.split('/').pop()));
+ const set = (/** @type {string[]} */ ...ids) => ({ data: { enabled: true, photos: ids.map((id) => ({ id })) } });
  const gesture = () => {
    for (const handler of listeners.pointerdown) handler({ preventDefault() {}, stopImmediatePropagation() {} });

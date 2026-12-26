@@ -116,7 +116,9 @@ them, invalid values fall back to the default and are logged once):
 
 Devices that ask for reduced motion get no fade in either case.
 
-Patches are applied in file-name order with `git apply`. To change one,
+Patches are applied in file-name order with `git apply`. They fit the upstream
+version of the last build in `built-versions.txt`; since 2.102.0 (the
+screensaver page became TypeScript) they no longer apply to older versions. To change one,
 work on a branch based on the upstream tag and regenerate them all with
 `git format-patch <tag>`.
 

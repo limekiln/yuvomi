@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 16:11:35 +0100
-Subject: [PATCH 5/6] feat(caldav): move a synced event to a calendar of
+Subject: [PATCH 5/9] feat(caldav): move a synced event to a calendar of
  another account (CALDAV_MOVE_ACROSS_ACCOUNTS, default on)
 
 The route accepted a new calendar for a synced event only inside its own
@@ -13,16 +13,16 @@ The copy is the source object with Yuvomi's fields patched in, so UID,
 attendees, alarms and categories survive.
 ---
  server/routes/calendar/helpers.js       |   6 +-
- server/services/caldav-cross-account.js | 278 ++++++++++++++++++
+ server/services/caldav-cross-account.js | 295 +++++++++++++++++++
  server/services/caldav-outbound.js      |  19 +-
- server/services/caldav-sync/run.js      |  16 +
+ server/services/caldav-sync/run.js      |  17 ++
  test/test-fork-caldav-cross-account.js  | 376 ++++++++++++++++++++++++
- 5 files changed, 692 insertions(+), 3 deletions(-)
+ 5 files changed, 710 insertions(+), 3 deletions(-)
  create mode 100644 server/services/caldav-cross-account.js
  create mode 100644 test/test-fork-caldav-cross-account.js
 
 diff --git a/server/routes/calendar/helpers.js b/server/routes/calendar/helpers.js
-index dc480fb4..09e77789 100644
+index f5122f5e..1554ce53 100644
 --- a/server/routes/calendar/helpers.js
 +++ b/server/routes/calendar/helpers.js
 @@ -22,6 +22,7 @@ import {
@@ -47,10 +47,10 @@ index dc480fb4..09e77789 100644
    const offered = database.prepare(`
 diff --git a/server/services/caldav-cross-account.js b/server/services/caldav-cross-account.js
 new file mode 100644
-index 00000000..a3afb4a9
+index 00000000..a3cb950d
 --- /dev/null
 +++ b/server/services/caldav-cross-account.js
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,295 @@
 +// --------------------------------------------------------
 +// Fork: move a synced CalDAV event to a calendar of ANOTHER CalDAV account.
 +//
@@ -78,14 +78,16 @@ index 00000000..a3afb4a9
 +import { withAccountOrigin, isAccountWideRefusal, collectionUrlOf } from '../utils/caldav-client.js';
 +
 +/** @typedef {ReturnType<typeof import('../db.js').get>} Connection */
++/** @typedef {Record<string, any>} Row  a database row */
++/** @typedef {(accountId: number) => Promise<any>} AccountOpener */
 +
 +const log = createLogger('CalDAV');
 +
 +const SWITCH = 'CALDAV_MOVE_ACROSS_ACCOUNTS';
-+let reportedInvalid = null;
++let reportedInvalid = /** @type {string|null} */ (null);
 +
 +/** Is the cross-account move switched on? Read on every call, default on. */
-+export function crossAccountMovesEnabled() {
++function crossAccountMovesEnabled() {
 +  const raw = process.env[SWITCH];
 +  if (raw === undefined || raw.trim() === '') return true;
 +  const value = raw.trim().toLowerCase();
@@ -101,6 +103,7 @@ index 00000000..a3afb4a9
 +/**
 + * May this synced event get a calendar of another account as its target?
 + * Only a row that belongs to an account: a row without one is never sent.
++ * @param {Row|null|undefined} event
 + */
 +export function mayTargetOtherAccount(event) {
 +  return crossAccountMovesEnabled() && event?.external_source === 'caldav' && event.caldav_account_id != null;
@@ -109,7 +112,7 @@ index 00000000..a3afb4a9
 +/**
 + * The account this pending move goes to, if it is NOT the account the run
 + * works for; otherwise null (the same-account move handles it).
-+ * @param {object} row       the freshly reloaded event row
++ * @param {Row} row          the freshly reloaded event row
 + * @param {number|null} accountId  the account of the running pass
 + */
 +export function crossAccountTarget(row, accountId) {
@@ -131,13 +134,13 @@ index 00000000..a3afb4a9
 + * `{ status: 'unavailable' }` when its server could not be reached or listed
 + * no calendar (an empty list is an incomplete answer, as everywhere here).
 + *
-+ * @param {{ findAccount: (id: number) => object|null|undefined,
-+ *           makeClient: (account: object) => any,
-+ *           urlsOf: (account: object) => string[] }} deps
++ * @param {{ findAccount: (id: number) => Row|null|undefined,
++ *           makeClient: (account: Row) => any,
++ *           urlsOf: (account: Row) => string[] }} deps
 + */
 +export function accountOpener({ findAccount, makeClient, urlsOf }) {
 +  const opened = new Map();
-+  return async (accountId) => {
++  return async (/** @type {number} */ accountId) => {
 +    if (opened.has(accountId)) return opened.get(accountId);
 +    const account = findAccount(accountId);
 +    let result;
@@ -150,7 +153,7 @@ index 00000000..a3afb4a9
 +        result = calendars?.length
 +          ? { status: 'ok', account, client, calendars, stop: outbound.createRefusalStop() }
 +          : { status: 'unavailable', reason: 'the server listed no calendar' };
-+      } catch (err) {
++      } catch (/** @type {any} */ err) {
 +        result = { status: 'unavailable', reason: err?.message || String(err) };
 +      }
 +    }
@@ -159,13 +162,24 @@ index 00000000..a3afb4a9
 +  };
 +}
 +
-+/** Same as caldav-outbound.js: the object name of the source, or `<uid>.ics`. */
++/**
++ * Same as caldav-outbound.js: the object name of the source, or `<uid>.ics`.
++ * @param {string} url
++ * @param {string} uid
++ */
 +function filenameFromUrl(url, uid) {
 +  const last = String(url).split('/').filter(Boolean).pop();
 +  return last && last.includes('.') ? last : `${uid}.ics`;
 +}
 +
-+/** Same question as `deletedByUser` in caldav-outbound.js, for the source account. */
++/**
++ * Same question as `deletedByUser` in caldav-outbound.js, for the source account.
++ * @param {Connection} conn
++ * @param {string} uid
++ * @param {string} sourceObjectUrl
++ * @param {string} sourceCalendarUrl
++ * @param {number|null} accountId
++ */
 +function deletedByUser(conn, uid, sourceObjectUrl, sourceCalendarUrl, accountId) {
 +  return !!conn.prepare(`
 +    SELECT 1 FROM calendar_pending_deletions
@@ -180,6 +194,8 @@ index 00000000..a3afb4a9
 + * Name and colour come from the destination account's selection, like the
 + * inbound writes them.
 + * @param {Connection} conn
++ * @param {number} eventId
++ * @param {{ calendarUrl: string, destCal: any, objectUrl: string, toAccountId: number }} to
 + */
 +function handOver(conn, eventId, { calendarUrl, destCal, objectUrl, toAccountId }) {
 +  const selected = conn.prepare(
@@ -204,16 +220,16 @@ index 00000000..a3afb4a9
 + *
 + * @param {Connection} conn
 + * @param {object} p
-+ * @param {object} p.client       client of the SOURCE account (the running pass)
-+ * @param {object} p.event        the row as selected for this pass
-+ * @param {object} p.fresh        the row reloaded right before
-+ * @param {object} p.known        the source object ({ url, etag, data, calendarUrl })
++ * @param {any}    p.client       client of the SOURCE account (the running pass)
++ * @param {Row}    p.event        the row as selected for this pass
++ * @param {Row}    p.fresh        the row reloaded right before
++ * @param {{ url: string, etag?: string, data?: string, calendarUrl: string }} p.known  the source object
 + * @param {string} p.url          address of the source object
 + * @param {string} p.patched      the source object with Yuvomi's fields patched in
-+ * @param {number} p.accountId    the source account
++ * @param {number|null} p.accountId  the source account
 + * @param {number} p.toAccountId  the destination account
-+ * @param {Function} p.openAccount  from `accountOpener`
-+ * @param {object} p.stop         refusal stop of the source pass
++ * @param {AccountOpener} p.openAccount  from `accountOpener`
++ * @param {ReturnType<typeof outbound.createRefusalStop>} p.stop  refusal stop of the source pass
 + * @param {string|null} p.zone    household time zone
 + * @returns {Promise<'moved'|'gone'|'wait'|'dropped'>}
 + *   moved: done, the row belongs to the destination account now;
@@ -240,7 +256,7 @@ index 00000000..a3afb4a9
 +    return 'wait';
 +  }
 +
-+  const destCal = dest.calendars.find((cal) => outbound.sameCalendarUrl(cal.url, moveTo));
++  const destCal = dest.calendars.find((/** @type {any} */ cal) => outbound.sameCalendarUrl(cal.url, moveTo));
 +  if (!destCal) {
 +    log.warn(`Destination calendar ${moveTo} is not on the server of account ${toAccountId}, keeping event ${event.id} where it is.`);
 +    dropMove(event.id);
@@ -248,7 +264,8 @@ index 00000000..a3afb4a9
 +  }
 +  const collectionUrl = String(destCal.url).replace(/\/?$/, '/');
 +  if (dest.stop.blocks(collectionUrl)) return 'wait';
-+  const dav = (onWait) => ({ failureAction: outbound.davFailureAction, onWait });
++  // `any`: handleUpdateError infers these two options from their defaults.
++  const dav = (/** @type {(refusal: any) => void} */ onWait) => /** @type {any} */ ({ failureAction: outbound.davFailureAction, onWait });
 +
 +  // 1. Create in the destination, through the destination account.
 +  const filename = filenameFromUrl(url, uid);
@@ -258,7 +275,7 @@ index 00000000..a3afb4a9
 +      await dest.client.createCalendarObject({
 +        calendar: { ...destCal, url: collectionUrl }, filename, iCalString: patched,
 +      });
-+    } catch (err) {
++    } catch (/** @type {any} */ err) {
 +      // 412: the name is taken in the destination. Our own copy from an
 +      // earlier attempt (same UID) is updated; anything else stays an error.
 +      if (err?.status !== 412) throw err;
@@ -266,7 +283,7 @@ index 00000000..a3afb4a9
 +      if (!copy) throw err;
 +      await dest.client.updateCalendarObject({ calendarObject: { url: objectUrl, etag: copy.etag, data: patched } });
 +    }
-+  } catch (err) {
++  } catch (/** @type {any} */ err) {
 +    if (outbound.classifyOutboundError(err) !== 'settled') {
 +      outbound.handleUpdateError(conn, err, event, 'move', 'CalDAV', dropMove,
 +        dav((refusal) => dest.stop.trip(refusal, collectionUrl)));
@@ -283,7 +300,7 @@ index 00000000..a3afb4a9
 +  let sourceRefusal = null;
 +  try {
 +    await client.deleteCalendarObject({ calendarObject: { url, etag: known.etag } });
-+  } catch (err) {
++  } catch (/** @type {any} */ err) {
 +    if (outbound.classifyOutboundError(err) !== 'settled') sourceRefusal = err;
 +  }
 +  if (sourceRefusal && isAccountWideRefusal(sourceRefusal)) stop.trip(sourceRefusal, collectionUrlOf(url));
@@ -312,9 +329,9 @@ index 00000000..a3afb4a9
 +
 +  if (!stillThere) {
 +    if (userDeletedIt) {
-+      outbound.queueDeletion(conn, {
++      outbound.queueDeletion(conn, /** @type {any} */ ({
 +        source: 'caldav', calendarExternalId: moveTo, eventExternalId: uid, objectUrl, accountId: toAccountId,
-+      });
++      }));
 +      log.warn(`Event ${event.id} was deleted during its move, queued the deletion of its copy in ${moveTo} (account ${toAccountId}).`);
 +    }
 +    return 'gone';
@@ -322,15 +339,15 @@ index 00000000..a3afb4a9
 +
 +  // 3. Hand the row to the destination account.
 +  handOver(conn, event.id, { calendarUrl: moveTo, destCal, objectUrl, toAccountId });
-+  outbound.dropDeletionsIn(conn, {
++  outbound.dropDeletionsIn(conn, /** @type {any} */ ({
 +    source: 'caldav', calendarExternalId: moveTo, eventExternalId: uid, accountId: toAccountId,
-+  });
++  }));
 +  outbound.settleOutbound(conn, fresh, moveTo, fresh, { snapshot: icsSnapshot(fresh, patched, uid, zone) });
 +  log.info(`Event ${event.id} moved from account ${accountId} to ${moveTo} (account ${toAccountId}).`);
 +  return 'moved';
 +}
 diff --git a/server/services/caldav-outbound.js b/server/services/caldav-outbound.js
-index fe98e00b..07547934 100644
+index fe98e00b..20351f2b 100644
 --- a/server/services/caldav-outbound.js
 +++ b/server/services/caldav-outbound.js
 @@ -31,6 +31,7 @@ import { icsSnapshot } from './outbound-echo.js';
@@ -345,7 +362,7 @@ index fe98e00b..07547934 100644
   */
  export async function flushAccount(conn, client, source, {
    deletions, updates, needsCalendars, accountId = null, isSelected = null, stop = outbound.createRefusalStop(),
-+  openAccount = null,
++  openAccount = /** @type {import('./caldav-cross-account.js').AccountOpener|null} */ (null),
  }) {
    const wanted = updates
      .filter((e) => e.external_object_url)
@@ -363,7 +380,7 @@ index fe98e00b..07547934 100644
  export async function processPendingUpdates(conn, client, source, objectIndex, calendarsByUrl = null, {
    accountId = null, fullRun = false, stop = outbound.createRefusalStop(),
 +  // Fork: opens another CalDAV account for a cross-account move (caldav-cross-account.js).
-+  openAccount = null,
++  openAccount = /** @type {import('./caldav-cross-account.js').AccountOpener|null} */ (null),
  } = {}) {
    const events = outbound.pendingUpdates(conn, source, { accountId });
    if (events.length === 0) return 0;
@@ -377,7 +394,7 @@ index fe98e00b..07547934 100644
      const dropMove = (/** @type {number} */ id) => outbound.clearOutboundMove(conn, id, moveTo);
 +    // ── Fork: move to a calendar of ANOTHER account (caldav-cross-account.js) ──
 +    const toAccountId = openAccount ? crossAccountTarget(fresh, accountId) : null;
-+    if (toAccountId != null) {
++    if (toAccountId != null && openAccount) {
 +      const outcome = await moveAcrossAccounts(conn, {
 +        client, event, fresh, known, url, patched, accountId, toAccountId, openAccount, stop, zone,
 +      });
@@ -390,7 +407,7 @@ index fe98e00b..07547934 100644
        // Kalenderliste unbekannt (Auflistung gescheitert): der Umzug bleibt
        // vorgemerkt, der Sync-Lauf entscheidet mit einer echten Liste.
 diff --git a/server/services/caldav-sync/run.js b/server/services/caldav-sync/run.js
-index 9f3680d9..8f0f624e 100644
+index 9f3680d9..46b5b26d 100644
 --- a/server/services/caldav-sync/run.js
 +++ b/server/services/caldav-sync/run.js
 @@ -31,6 +31,7 @@ import {
@@ -401,7 +418,7 @@ index 9f3680d9..8f0f624e 100644
  
  /** @typedef {ReturnType<typeof import('../../db.js').get>} Connection */
  
-@@ -50,6 +51,19 @@ function accountUrls(conn, account) {
+@@ -50,6 +51,20 @@ function accountUrls(conn, account) {
    ];
  }
  
@@ -409,10 +426,11 @@ index 9f3680d9..8f0f624e 100644
 + * Fork: opens other accounts for a cross-account move
 + * (services/caldav-cross-account.js), each limited to its own server.
 + * @param {Connection} conn
++ * @param {(account: any) => any} makeClient
 + */
 +function otherAccounts(conn, makeClient) {
 +  return accountOpener({
-+    findAccount: (id) => getAllAccounts(conn).find((acc) => acc.id === id),
++    findAccount: (id) => getAllAccounts(conn).find((/** @type {any} */ acc) => acc.id === id),
 +    makeClient,
 +    urlsOf: (acc) => accountUrls(conn, acc),
 +  });
@@ -421,7 +439,7 @@ index 9f3680d9..8f0f624e 100644
  // --------------------------------------------------------
  // Sync
  // --------------------------------------------------------
-@@ -616,6 +630,7 @@ async function syncAccount(account, makeClient, inbound) {
+@@ -616,6 +631,7 @@ async function syncAccount(account, makeClient, inbound) {
      reportWaitingDeletions(conn, account);
      const pushed = await processPendingUpdates(conn, client, 'caldav', acc.objectIndex, calendarsByUrl, {
        accountId: account.id, fullRun: true, stop,
@@ -429,7 +447,7 @@ index 9f3680d9..8f0f624e 100644
      });
      if (pushed) log.info(`${pushed} local change(s) pushed to the server.`);
    } catch (err) {
-@@ -989,6 +1004,7 @@ async function runFlushOutbound(conn, { createClient } = {}) {
+@@ -989,6 +1005,7 @@ async function runFlushOutbound(conn, { createClient } = {}) {
        if (deletions.length || updates.length) {
          const res = await flushAccount(conn, client, 'caldav', {
            deletions, updates, needsCalendars, accountId: account.id, isSelected, stop,
@@ -439,7 +457,7 @@ index 9f3680d9..8f0f624e 100644
          total.updated += res.updated;
 diff --git a/test/test-fork-caldav-cross-account.js b/test/test-fork-caldav-cross-account.js
 new file mode 100644
-index 00000000..fbee8e3b
+index 00000000..a8959643
 --- /dev/null
 +++ b/test/test-fork-caldav-cross-account.js
 @@ -0,0 +1,376 @@
@@ -483,7 +501,7 @@ index 00000000..fbee8e3b
 +  "INSERT INTO users (username, display_name, password_hash, role) VALUES ('admin','Admin','x','admin')"
 +).run().lastInsertRowid);
 +
-+const servers = { a: await startFakeDavServer(), b: await startFakeDavServer() };
++const servers = /** @type {Record<string, any>} */ ({ a: await startFakeDavServer(), b: await startFakeDavServer() });
 +test.after(() => Promise.all(Object.values(servers).map((s) => s.close())));
 +
 +const UID = 'move-me@test';
@@ -492,12 +510,12 @@ index 00000000..fbee8e3b
 +// ── Fixtures ────────────────────────────────────────────────────────────────────
 +
 +/** An event with properties Yuvomi does not model: they must survive the move. */
-+function vevent(uid, summary) {
++function vevent(/** @type {string} */ uid, /** @type {string} */ summary) {
 +  return [
 +    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Example//EN',
 +    'BEGIN:VEVENT', `UID:${uid}`, 'DTSTAMP:20260101T090000Z', `SUMMARY:${summary}`,
 +    'DTSTART:20350310T090000Z', 'DTEND:20350310T100000Z',
-+    'ATTENDEE;CN=Diana:mailto:diana@example.org', 'CATEGORIES:Familie',
++    'ATTENDEE;CN=Berta:mailto:berta@example.org', 'CATEGORIES:Familie',
 +    'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:Reminder', 'TRIGGER:-PT15M', 'END:VALARM',
 +    'END:VEVENT', 'END:VCALENDAR',
 +  ].join('\r\n');
@@ -512,7 +530,7 @@ index 00000000..fbee8e3b
 +}
 +
 +/** An account on its own server with one enabled calendar `slug`. */
-+function account(dav, user, slug, name) {
++function account(/** @type {any} */ dav, /** @type {string} */ user, /** @type {string} */ slug, /** @type {string} */ name) {
 +  const accountId = Number(db.prepare(
 +    'INSERT INTO caldav_accounts (name, caldav_url, username, password) VALUES (?, ?, ?, ?)'
 +  ).run(`Account ${user}`, dav.url, user, 'p').lastInsertRowid);
@@ -526,21 +544,21 @@ index 00000000..fbee8e3b
 +  return { dav, user, accountId, url };
 +}
 +
-+/** Felix (private calendar, server A) and the family account (server B). */
++/** Anna (private calendar, server A) and the family account (server B). */
 +function twoAccounts() {
 +  reset();
-+  const a = account(servers.a, 'felix', 'private', 'Privat');
++  const a = account(servers.a, 'anna', 'private', 'Privat');
 +  const b = account(servers.b, 'family', 'family', 'Familie');
 +  a.dav.putObject(a.url, FILE, vevent(UID, 'Hairdresser'));
 +  return { a, b };
 +}
 +
-+const row = (id) => db.prepare('SELECT * FROM calendar_events WHERE id = ?').get(id);
++const row = (/** @type {number} */ id) => db.prepare('SELECT * FROM calendar_events WHERE id = ?').get(id);
 +const rowsWithUid = (uid = UID) => db.prepare('SELECT * FROM calendar_events WHERE external_calendar_id = ? ORDER BY id').all(uid);
 +const tombstones = () => db.prepare(
 +  'SELECT calendar_external_id, object_url, caldav_account_id FROM calendar_pending_deletions ORDER BY id'
 +).all();
-+const calendarRef = (url) => db.prepare("SELECT id FROM external_calendars WHERE source = 'caldav' AND external_id = ?").get(url)?.id;
++const calendarRef = (/** @type {string} */ url) => db.prepare("SELECT id FROM external_calendars WHERE source = 'caldav' AND external_id = ?").get(url)?.id;
 +
 +/** Imports the event the way a sync leaves it: a row of account A. */
 +async function imported() {
@@ -553,7 +571,7 @@ index 00000000..fbee8e3b
 +}
 +
 +/** Marks the move the way the route does (target + pending move). */
-+function queueMove(id, to) {
++function queueMove(/** @type {number} */ id, /** @type {{ accountId: number, url: string }} */ to) {
 +  db.prepare(`
 +    UPDATE calendar_events
 +    SET target_caldav_account_id = ?, target_caldav_calendar_url = ?, outbound_move_to = ?, outbound_attempts = 0
@@ -561,30 +579,30 @@ index 00000000..fbee8e3b
 +  `).run(to.accountId, to.url, to.url, id);
 +}
 +
-+function senderOf(request) {
++function senderOf(/** @type {any} */ request) {
 +  const [scheme, value] = String(request.headers.authorization || '').split(' ');
 +  if (scheme !== 'Basic') return null;
 +  return Buffer.from(value, 'base64').toString('utf8').split(':')[0];
 +}
-+const describe = (request) => `${request.method} ${request.path} (${senderOf(request)})`;
-+const writesAt = (dav) => dav.requests.filter((r) => r.method === 'PUT' || r.method === 'DELETE');
++const describe = (/** @type {any} */ request) => `${request.method} ${request.path} (${senderOf(request)})`;
++const writesAt = (/** @type {any} */ dav) => dav.requests.filter((/** @type {any} */ r) => r.method === 'PUT' || r.method === 'DELETE');
 +
 +/** Every server only ever sees requests of its own account. */
-+function assertRequestsStayWithTheirAccount(accounts) {
++function assertRequestsStayWithTheirAccount(/** @type {Record<string, any>} */ accounts) {
 +  for (const acc of Object.values(accounts)) {
 +    assert.deepEqual(
-+      acc.dav.requests.filter((r) => senderOf(r) !== acc.user).map(describe), [],
++      acc.dav.requests.filter((/** @type {any} */ r) => senderOf(r) !== acc.user).map(describe), [],
 +      `the server of ${acc.user} received requests of another account`,
 +    );
 +  }
 +}
 +
-+function assertMoved({ a, b, id }, { summary = 'Hairdresser' } = {}) {
++function assertMoved(/** @type {{ a: any, b: any, id: number }} */ { a, b, id }, { summary = 'Hairdresser' } = {}) {
 +  const copy = b.dav.getObject(b.url, FILE);
 +  assert.ok(copy, `the event is not in the destination: ${b.dav.objectNames(b.url).join(', ')}`);
 +  assert.match(copy.data, new RegExp(`UID:${UID}`), 'the copy has another UID');
 +  assert.match(copy.data, new RegExp(`SUMMARY:${summary}`));
-+  assert.match(copy.data, /ATTENDEE;CN=Diana/, 'the attendee was lost');
++  assert.match(copy.data, /ATTENDEE;CN=Berta/, 'the attendee was lost');
 +  assert.match(copy.data, /CATEGORIES:Familie/, 'the categories were lost');
 +  assert.match(copy.data, /BEGIN:VALARM/, 'the alarm was lost');
 +  assert.equal(a.dav.getObject(a.url, FILE), null, 'the event is still in the source');
@@ -595,7 +613,7 @@ index 00000000..fbee8e3b
 +  assert.equal(r.external_object_url, `${b.url}${FILE}`);
 +  assert.equal(r.outbound_move_to, null);
 +  assert.equal(r.outbound_dirty, 0);
-+  assert.deepEqual(rowsWithUid().map((x) => x.id), [id], 'the move created or lost a row');
++  assert.deepEqual(rowsWithUid().map((/** @type {any} */ x) => x.id), [id], 'the move created or lost a row');
 +  assertRequestsStayWithTheirAccount({ a, b });
 +}
 +
@@ -607,7 +625,7 @@ index 00000000..fbee8e3b
 +});
 +const http = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
 +test.after(() => new Promise((resolve) => { http.closeAllConnections?.(); http.close(resolve); }));
-+const api = (method, path, body) => fetch(`http://127.0.0.1:${http.address().port}/api/v1/calendar${path}`, {
++const api = (/** @type {string} */ method, /** @type {string} */ path, /** @type {unknown} */ body) => fetch(`http://127.0.0.1:${http.address().port}/api/v1/calendar${path}`, {
 +  method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined,
 +});
 +
@@ -621,15 +639,15 @@ index 00000000..fbee8e3b
 +  await waitForExternalJobs();
 +
 +  assertMoved({ a, b, id });
-+  const created = b.dav.seen('PUT').filter((r) => r.body.includes(`UID:${UID}`));
++  const created = b.dav.seen('PUT').filter((/** @type {any} */ r) => r.body.includes(`UID:${UID}`));
 +  assert.equal(created.length, 1);
 +  assert.equal(senderOf(created[0]), 'family', 'created through the wrong account');
-+  assert.equal(senderOf(a.dav.seen('DELETE')[0]), 'felix', 'deleted through the wrong account');
++  assert.equal(senderOf(a.dav.seen('DELETE')[0]), 'anna', 'deleted through the wrong account');
 +
 +  // The next run neither brings it back to A nor duplicates it.
 +  await caldavSync.sync();
 +  assertMoved({ a, b, id });
-+  assert.deepEqual(writesAt(a.dav).filter((r) => r.method === 'PUT').map(describe), []);
++  assert.deepEqual(writesAt(a.dav).filter((/** @type {any} */ r) => r.method === 'PUT').map(describe), []);
 +});
 +
 +test('edit and move in one save: the copy carries the edit', async () => {
@@ -650,7 +668,7 @@ index 00000000..fbee8e3b
 +    const { a, b, id } = await imported();
 +    queueMove(id, b);
 +
-+    await caldavSync[run]();
++    await caldavSync[/** @type {'sync' | 'flushOutbound'} */ (run)]();
 +
 +    assertMoved({ a, b, id });
 +  });
@@ -687,7 +705,7 @@ index 00000000..fbee8e3b
 +
 +  // While A keeps refusing, the event stays one row in B (A's copy is hidden).
 +  await caldavSync.sync();
-+  assert.deepEqual(rowsWithUid().map((x) => x.id), [id]);
++  assert.deepEqual(rowsWithUid().map((/** @type {any} */ x) => x.id), [id]);
 +  assert.equal(row(id).caldav_account_id, b.accountId);
 +
 +  a.dav.allowAll();
@@ -719,7 +737,7 @@ index 00000000..fbee8e3b
 +test('the destination account is unreachable: the move waits, the source stays', async () => {
 +  const { a, b, id } = await imported();
 +  queueMove(id, b);
-+  const createClient = async (acc) => {
++  const createClient = async (/** @type {any} */ acc) => {
 +    if (acc.id === b.accountId) throw new Error('connect ECONNREFUSED');
 +    return createCalDAVClient(acc);
 +  };

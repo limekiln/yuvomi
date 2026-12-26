@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 18:35:59 +0100
-Subject: [PATCH 6/6] feat(shopping): remember items per list for suggestions
+Subject: [PATCH 6/9] feat(shopping): remember items per list for suggestions
  and categories (SHOPPING_ITEM_MEMORY, default on)
 
 Upstream's quick-add suggestions read the item rows that are still on a
@@ -51,12 +51,12 @@ not in the OpenAPI document).
  server/routes/shopping/index.ts               |   3 +
  server/routes/shopping/item-memory.ts         | 138 ++++++
  server/routes/shopping/items.ts               |   9 +-
- server/services/shopping-item-memory.ts       | 334 +++++++++++++++
+ server/services/shopping-item-memory.ts       | 335 ++++++++++++++
  test/test-fork-shopping-item-memory-off.js    |  80 ++++
  test/test-fork-shopping-item-memory-routes.js | 284 ++++++++++++
- test/test-fork-shopping-item-memory-ui.js     | 404 ++++++++++++++++++
+ test/test-fork-shopping-item-memory-ui.js     | 411 ++++++++++++++++++
  test/test-fork-shopping-item-memory.js        | 371 ++++++++++++++++
- 14 files changed, 1884 insertions(+), 5 deletions(-)
+ 14 files changed, 1892 insertions(+), 5 deletions(-)
  create mode 100644 public/utils/shopping-item-memory.ts
  create mode 100644 server/routes/shopping/item-memory.ts
  create mode 100644 server/services/shopping-item-memory.ts
@@ -66,7 +66,7 @@ not in the OpenAPI document).
  create mode 100644 test/test-fork-shopping-item-memory.js
 
 diff --git a/public/pages/shopping/data.ts b/public/pages/shopping/data.ts
-index b6b4a183..53860c8f 100644
+index a8868906..9a6dca69 100644
 --- a/public/pages/shopping/data.ts
 +++ b/public/pages/shopping/data.ts
 @@ -6,6 +6,8 @@ import { api } from '/api.js';
@@ -88,10 +88,10 @@ index b6b4a183..53860c8f 100644
      // die Laufnummer, zu der ihre Artikel gehoeren. Auch eine gecachte - sie
      // IST der Stand, den die Seite zeigt, und liegt er unter der Laufnummer,
 diff --git a/public/pages/shopping/views/quick-add.ts b/public/pages/shopping/views/quick-add.ts
-index d2680ffe..4a3028f9 100644
+index 80f79279..b6837bd5 100644
 --- a/public/pages/shopping/views/quick-add.ts
 +++ b/public/pages/shopping/views/quick-add.ts
-@@ -8,6 +8,8 @@ import { t } from '/i18n.js';
+@@ -9,6 +9,8 @@ import { t } from '/i18n.js';
  import { html, nothing } from 'lit-html';
  import { draw } from '/utils/lit-draw.ts';
  import { DEFAULT_CATEGORY_NAME, categoryLabel } from '/utils/shopping-categories.ts';
@@ -100,7 +100,7 @@ index d2680ffe..4a3028f9 100644
  import { findPageFab } from '/utils/fab.ts';
  import { showToast, feedbackScope } from '/utils/toast-show.ts';
  import { shopState, shopHooks, state } from '../state.ts';
-@@ -141,8 +143,13 @@ export function wireAutocomplete(container: HTMLElement) {
+@@ -142,8 +144,13 @@ export function wireAutocomplete(container: HTMLElement) {
  
      shopState.autocompleteTimeout = setTimeout(async () => {
        try {
@@ -115,7 +115,7 @@ index d2680ffe..4a3028f9 100644
          if (!suggestions.length) { dropdown.hidden = true; return; }
  
          // Angezeigt wird nur der Name - Kategorie/Menge reisen unsichtbar als
-@@ -152,7 +159,8 @@ export function wireAutocomplete(container: HTMLElement) {
+@@ -153,7 +160,8 @@ export function wireAutocomplete(container: HTMLElement) {
          draw(dropdown, html`${suggestions.map((s: { name: string; category?: string | null; quantity?: string | null }, i: number) =>
            html`<div class="autocomplete-item" data-idx="${i}" data-name="${s.name}"
                  data-category="${s.category ?? ''}" data-quantity="${s.quantity ?? ''}"><span>${s.name}</span>${
@@ -125,7 +125,7 @@ index d2680ffe..4a3028f9 100644
          )}`);
          dropdown.hidden = false;
          activeIdx = -1;
-@@ -165,6 +173,9 @@ export function wireAutocomplete(container: HTMLElement) {
+@@ -166,6 +174,9 @@ export function wireAutocomplete(container: HTMLElement) {
            });
          });
  
@@ -135,7 +135,7 @@ index d2680ffe..4a3028f9 100644
          if (window.lucide) window.lucide.createIcons({ el: dropdown });
        } catch { dropdown.hidden = true; }
      }, 200);
-@@ -187,6 +198,10 @@ export function wireAutocomplete(container: HTMLElement) {
+@@ -188,6 +199,10 @@ export function wireAutocomplete(container: HTMLElement) {
        e.preventDefault();
        applyAutocompleteSuggestion(container, items[activeIdx]);
        dropdown.hidden = true;
@@ -146,7 +146,7 @@ index d2680ffe..4a3028f9 100644
      } else if (e.key === 'Escape') {
        dropdown.hidden = true;
      }
-@@ -412,7 +427,9 @@ export function wireQuickAdd(container: HTMLElement) {
+@@ -413,7 +428,9 @@ export function wireQuickAdd(container: HTMLElement) {
          // ein Satz sagt, was aus der Eingabe geworden ist.
          showToast(t('shopping.itemBackToast', { name: revive.name }), 'info', 3000, null, { scope });
        } else {
@@ -158,7 +158,7 @@ index d2680ffe..4a3028f9 100644
          state.items.push(data.data);
          // Einfügen in DOM ohne komplettes Re-Render
 diff --git a/public/styles/shopping.css b/public/styles/shopping.css
-index 519e5dd2..54c7a581 100644
+index 0a9cf297..5a5924b1 100644
 --- a/public/styles/shopping.css
 +++ b/public/styles/shopping.css
 @@ -582,6 +582,71 @@
@@ -219,14 +219,14 @@ index 519e5dd2..54c7a581 100644
 +  height: 40px;
 +  padding: 0;
 +  border: 0;
-+  border-radius: var(--radius-sm);
++  border-radius: var(--radius-full);
 +  background: transparent;
 +  color: var(--color-text-secondary);
 +  cursor: pointer;
 +}
 +
 +.autocomplete-item__forget:hover {
-+  color: var(--color-danger);
++  color: var(--color-danger-ink);
 +  background-color: var(--color-surface-hover);
 +}
 +
@@ -657,10 +657,10 @@ index b52409fa..973086ce 100644
      // Artikel gleich mit (#831) - sonst hinge er bis zum nächsten Sync-Intervall
 diff --git a/server/services/shopping-item-memory.ts b/server/services/shopping-item-memory.ts
 new file mode 100644
-index 00000000..3ce69f1e
+index 00000000..54602229
 --- /dev/null
 +++ b/server/services/shopping-item-memory.ts
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,335 @@
 +/**
 + * Module: Shopping item memory (fork patch 0006)
 + * Purpose: remembers, per shopping list, every item name that was put on it -
@@ -693,6 +693,7 @@ index 00000000..3ce69f1e
 +
 +import { createLogger } from '../logger.js';
 +import { unknownMigrationVersions } from '../db/migrate.ts';
++import { withTx } from '../db/tx.ts';
 +
 +const log = createLogger('Shopping');
 +
@@ -868,7 +869,7 @@ index 00000000..3ce69f1e
 +      log.warn('Shopping item memory not installed: this database was written by a newer version (suggestions work as upstream\'s).');
 +      return false;
 +    }
-+    database.transaction(() => {
++    withTx(database, () => {
 +      const existed = Boolean(database.prepare(
 +        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
 +      ).get(TABLE));
@@ -888,7 +889,7 @@ index 00000000..3ce69f1e
 +      database.exec(`DELETE FROM ${TABLE} WHERE list_id NOT IN (SELECT id FROM shopping_lists)`);
 +      database.exec(TRIGGERS_SQL);
 +      for (const sql of SELF_CHECK_SQL) database.prepare(sql);
-+    })();
++    });
 +    installed.add(database);
 +    return true;
 +  } catch (err: any) {
@@ -903,7 +904,7 @@ index 00000000..3ce69f1e
 +}
 +
 +/** The category an item gets without one (see DEFAULT_CATEGORY_SQL); null without categories. */
-+export function defaultCategory(database: any): string | null {
++function defaultCategory(database: any): string | null {
 +  return database.prepare(`SELECT ${DEFAULT_CATEGORY_SQL} AS name`).get()?.name ?? null;
 +}
 +
@@ -982,7 +983,7 @@ index 00000000..3ce69f1e
 +  if (!key) return 0;
 +  const ids = rowsOf(database, listId).filter((r) => nameKey(r.name) === key).map((r) => r.id);
 +  const remove = database.prepare(`DELETE FROM ${TABLE} WHERE id = ?`);
-+  database.transaction(() => { for (const id of ids) remove.run(id); })();
++  withTx(database, () => { for (const id of ids) remove.run(id); });
 +  return ids.length;
 +}
 +
@@ -997,7 +998,7 @@ index 00000000..3ce69f1e
 +}
 diff --git a/test/test-fork-shopping-item-memory-off.js b/test/test-fork-shopping-item-memory-off.js
 new file mode 100644
-index 00000000..e043a698
+index 00000000..b1532a53
 --- /dev/null
 +++ b/test/test-fork-shopping-item-memory-off.js
 @@ -0,0 +1,80 @@
@@ -1035,7 +1036,7 @@ index 00000000..e043a698
 +const baseUrl = await new Promise((r) => server.on('listening', () => r(`http://127.0.0.1:${server.address().port}`)));
 +test.after(() => server.close());
 +
-+async function call(method, path, body) {
++async function call(/** @type {string} */ method, /** @type {string} */ path, /** @type {any} */ body = undefined) {
 +  const res = await fetch(`${baseUrl}/api/v1/shopping${path}`, {
 +    method,
 +    headers: body ? { 'Content-Type': 'application/json' } : undefined,
@@ -1046,7 +1047,7 @@ index 00000000..e043a698
 +  return { status: res.status, body: json };
 +}
 +
-+const newList = async (name) => (await call('POST', '/', { name })).body.data.id;
++const newList = async (/** @type {string} */ name) => (await call('POST', '/', { name })).body.data.id;
 +
 +test('no memory table and no triggers on the connection', () => {
 +  assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'fork_shopping_item_memory'").get(), undefined);
@@ -1083,7 +1084,7 @@ index 00000000..e043a698
 +});
 diff --git a/test/test-fork-shopping-item-memory-routes.js b/test/test-fork-shopping-item-memory-routes.js
 new file mode 100644
-index 00000000..79596505
+index 00000000..66e96908
 --- /dev/null
 +++ b/test/test-fork-shopping-item-memory-routes.js
 @@ -0,0 +1,284 @@
@@ -1124,7 +1125,7 @@ index 00000000..79596505
 +const baseUrl = await new Promise((r) => server.on('listening', () => r(`http://127.0.0.1:${server.address().port}`)));
 +test.after(() => server.close());
 +
-+async function call(method, path, body) {
++async function call(/** @type {string} */ method, /** @type {string} */ path, /** @type {any} */ body = undefined) {
 +  const res = await fetch(`${baseUrl}/api/v1/shopping${path}`, {
 +    method,
 +    headers: body ? { 'Content-Type': 'application/json' } : undefined,
@@ -1139,14 +1140,14 @@ index 00000000..79596505
 +  return (await call('POST', '/', { name })).body.data.id;
 +}
 +
-+async function addItem(listId, name, category) {
++async function addItem(/** @type {number} */ listId, /** @type {string} */ name, /** @type {string|undefined} */ category = undefined) {
 +  const r = await call('POST', `/${listId}/items`, category === undefined ? { name } : { name, category });
 +  assert.equal(r.status, 201, JSON.stringify(r.body));
 +  return r.body.data;
 +}
 +
-+const suggest = (listId, q) => call('GET', `/suggestions?q=${encodeURIComponent(q)}&list_id=${listId}`);
-+const names = (r) => r.body.data.map((s) => s.name);
++const suggest = (/** @type {number} */ listId, /** @type {string} */ q) => call('GET', `/suggestions?q=${encodeURIComponent(q)}&list_id=${listId}`);
++const names = (/** @type {any} */ r) => r.body.data.map((/** @type {any} */ s) => s.name);
 +
 +test('suggestions survive "clear checked"', async () => {
 +  const list = await newList();
@@ -1217,7 +1218,7 @@ index 00000000..79596505
 +  assert.equal((await suggest(list, 'Quark')).body.data[0].category, 'Kühlregal', 'a rename carries over');
 +
 +  await call('DELETE', `/categories/${cat.id}`);
-+  const valid = db.prepare('SELECT name FROM shopping_categories').all().map((c) => c.name);
++  const valid = db.prepare('SELECT name FROM shopping_categories').all().map((/** @type {any} */ c) => c.name);
 +  const after = (await suggest(list, 'Quark')).body.data[0].category;
 +  assert.ok(valid.includes(after), `${after} must exist`);
 +
@@ -1317,7 +1318,7 @@ index 00000000..79596505
 +  assert.deepEqual(sessionModuleAccessRequirement('/shopping/suggestions', 'GET'), { moduleKey: 'shopping', access: 'read' });
 +});
 +
-+const memoryRow = (listId, name) => db.prepare(
++const memoryRow = (/** @type {number} */ listId, /** @type {string} */ name) => db.prepare(
 +  'SELECT category, use_count FROM fork_shopping_item_memory WHERE list_id = ? AND name = ?'
 +).get(listId, name);
 +
@@ -1373,10 +1374,10 @@ index 00000000..79596505
 +});
 diff --git a/test/test-fork-shopping-item-memory-ui.js b/test/test-fork-shopping-item-memory-ui.js
 new file mode 100644
-index 00000000..06775de8
+index 00000000..afd6564b
 --- /dev/null
 +++ b/test/test-fork-shopping-item-memory-ui.js
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,411 @@
 +/**
 + * Fork test (patch 0006): the client side of the per-list item memory -
 + * public/utils/shopping-item-memory.ts and its hooks in pages/shopping/
@@ -1398,21 +1399,22 @@ index 00000000..06775de8
 +
 +const { installMiniDom } = await import('./mini-dom.js');
 +installMiniDom();
++/** @type {any[]} */
 +const toasts = [];
 +globalThis.window.yuvomi = { ...globalThis.window.yuvomi, showToast: (text, kind) => { toasts.push([text, kind]); } };
 +globalThis.document.getElementById = () => null;
-+globalThis.localStorage = (() => {
++globalThis.localStorage = /** @type {any} */ ((() => {
 +  const data = new Map();
 +  return {
-+    getItem: (k) => (data.has(k) ? data.get(k) : null),
-+    setItem: (k, v) => { data.set(k, String(v)); },
-+    removeItem: (k) => { data.delete(k); },
++    getItem: (/** @type {any} */ k) => (data.has(k) ? data.get(k) : null),
++    setItem: (/** @type {any} */ k, /** @type {any} */ v) => { data.set(k, String(v)); },
++    removeItem: (/** @type {any} */ k) => { data.delete(k); },
 +    clear: () => data.clear(),
 +  };
-+})();
++})());
 +
 +const { __test: shopping } = await import('../public/pages/shopping/index.ts');
-+const memory = await import('/utils/shopping-item-memory.ts');
++const memory = await import('../public/utils/shopping-item-memory.ts');
 +
 +const CATEGORIES = [
 +  { id: 1, name: 'Obst', icon: 'apple', sort_order: 0 },
@@ -1420,7 +1422,7 @@ index 00000000..06775de8
 +  { id: 3, name: 'Sonstiges', icon: 'tag', sort_order: 2 },
 +];
 +const LIST = { id: 5, name: 'Wocheneinkauf', item_total: 0, item_checked: 0 };
-+const item = (id, name, category, over = {}) => ({
++const item = (/** @type {any} */ id, /** @type {string} */ name, /** @type {string} */ category, over = {}) => ({
 +  id, list_id: 5, name, quantity: null, category, is_checked: 0,
 +  price_cents: null, store_id: null, url: null, notes: null, tags: [], sort_order: id, ...over,
 +});
@@ -1432,7 +1434,7 @@ index 00000000..06775de8
 +  shopping.resetPlacementHold();
 +  shopping.setSettlePauseMsForTest(0);
 +  toasts.length = 0;
-+  delete globalThis.__locale;
++  delete /** @type {any} */ (globalThis).__locale;
 +  globalThis.localStorage.clear();
 +  Object.assign(shopping.state, {
 +    lists: [{ ...LIST }], activeList: LIST, activeListId: LIST.id, items: [],
@@ -1446,30 +1448,31 @@ index 00000000..06775de8
 +}
 +
 +/** Records every request; the answer per "METHOD path", else { data: null }. */
-+async function calls(fn, answers = {}) {
++async function calls(/** @type {Function} */ fn, /** @type {Record<string, any>} */ answers = {}) {
++  /** @type {any[]} */
 +  const log = [];
-+  const before = globalThis.__apiStub;
-+  const record = (method) => async (path, body) => {
++  const before = /** @type {any} */ (globalThis).__apiStub;
++  const record = (/** @type {string} */ method) => async (/** @type {string} */ path, /** @type {any} */ body) => {
 +    log.push({ method, path, body });
 +    const fixed = answers[`${method} ${path}`];
 +    const answer = typeof fixed === 'function' ? fixed(body) : fixed;
 +    if (answer instanceof Error) throw answer;
 +    return answer ?? { data: null };
 +  };
-+  globalThis.__apiStub = {
++  /** @type {any} */ (globalThis).__apiStub = {
 +    get: record('GET'), post: record('POST'), put: record('PUT'), patch: record('PATCH'), delete: record('DELETE'),
 +  };
 +  try {
 +    await fn();
 +  } finally {
-+    globalThis.__apiStub = before;
++    /** @type {any} */ (globalThis).__apiStub = before;
 +  }
 +  return log;
 +}
-+const paths = (log) => log.map((c) => `${c.method} ${c.path}`);
-+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++const paths = (/** @type {any} */ log) => log.map((/** @type {any} */ c) => `${c.method} ${c.path}`);
++const sleep = (/** @type {number} */ ms) => new Promise((r) => setTimeout(r, ms));
 +
-+const unescapeHtml = (s) => s.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
++const unescapeHtml = (/** @type {any} */ s) => s.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 +
 +/**
 + * The dropdown as rows the way a browser would hand them out: each rendered
@@ -1477,6 +1480,7 @@ index 00000000..06775de8
 + * its forget button an object whose closest() is that row.
 + */
 +function fakeDropdown() {
++  /** @type {any[]} */
 +  const rows = [];
 +  let html = '';
 +  return {
@@ -1484,71 +1488,75 @@ index 00000000..06775de8
 +    rows,
 +    get html() { return html; },
 +    ownerDocument: litDocument,
-+    replaceChildren(...nodes) {
++    replaceChildren(/** @type {any[]} */ ...nodes) {
 +      const markup = nodesMarkup(nodes);
 +      html = markup;
 +      rows.length = 0;
 +      for (const part of markup.split('<div class="autocomplete-item"').slice(1)) {
-+        const attr = (name) => unescapeHtml(part.match(new RegExp(`data-${name}="([^"]*)"`))?.[1] ?? '');
-+        const row = {
++        const attr = (/** @type {string} */ name) => unescapeHtml(part.match(new RegExp(`data-${name}="([^"]*)"`))?.[1] ?? '');
++        const row = /** @type {any} */ ({
 +          dataset: { name: attr('name'), category: attr('category'), quantity: attr('quantity') },
 +          listeners: {},
 +          removed: false,
 +          classes: new Set(),
-+          addEventListener(type, fn) { this.listeners[type] = fn; },
++          addEventListener(/** @type {string} */ type, /** @type {any} */ fn) { this.listeners[type] = fn; },
 +          remove() { this.removed = true; },
-+        };
++        });
 +        row.classList = {
-+          toggle: (name, force) => ((force ?? !row.classes.has(name)) ? row.classes.add(name) : row.classes.delete(name)),
-+          remove: (name) => row.classes.delete(name),
-+          contains: (name) => row.classes.has(name),
++          toggle: (/** @type {string} */ name, /** @type {any} */ force) => ((force ?? !row.classes.has(name)) ? row.classes.add(name) : row.classes.delete(name)),
++          remove: (/** @type {string} */ name) => row.classes.delete(name),
++          contains: (/** @type {string} */ name) => row.classes.has(name),
 +        };
 +        row.forget = /class="autocomplete-item__forget"/.test(part)
-+          ? { listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; }, closest: () => row }
++          ? { listeners: {}, addEventListener(/** @type {string} */ type, /** @type {any} */ fn) { this.listeners[type] = fn; }, closest: () => row }
 +          : null;
 +        rows.push(row);
 +      }
 +    },
-+    querySelectorAll(sel) {
++    querySelectorAll(/** @type {any} */ sel) {
 +      const live = rows.filter((r) => !r.removed);
 +      if (sel === '.autocomplete-item') return live;
 +      if (sel === '.autocomplete-item__forget') return live.map((r) => r.forget).filter(Boolean);
 +      return [];
 +    },
-+    querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; },
++    querySelector(/** @type {any} */ sel) { return this.querySelectorAll(sel)[0] ?? null; },
 +  };
 +}
 +
 +/** The quick-add form with its dropdown, wired the way the page wires it. */
 +function form({ cat = 'Sonstiges' } = {}) {
++  /** @type {Record<string, any>} */
 +  const inputListeners = {};
++  /** @type {Record<string, any>} */
 +  const formListeners = {};
++  /** @type {Record<string, any>} */
 +  const catListeners = {};
 +  const name = {
 +    value: '', focus() {}, classList: { add() {}, remove() {} },
-+    addEventListener(type, fn) { inputListeners[type] = fn; },
++    addEventListener(/** @type {string} */ type, /** @type {any} */ fn) { inputListeners[type] = fn; },
 +  };
 +  const qty = { value: '' };
 +  const catSelect = {
 +    value: cat, options: CATEGORIES.map((c) => ({ value: c.name })),
-+    addEventListener(type, fn) { catListeners[type] = fn; },
++    addEventListener(/** @type {string} */ type, /** @type {any} */ fn) { catListeners[type] = fn; },
 +  };
 +  const dropdown = fakeDropdown();
-+  const formEl = { addEventListener(type, fn) { (formListeners[type] ??= []).push(fn); }, querySelector: () => null };
++  const formEl = { addEventListener(/** @type {string} */ type, /** @type {any} */ fn) { (formListeners[type] ??= []).push(fn); }, querySelector: () => null };
++  /** @type {Record<string, any>} */
 +  const els = {
 +    '#quick-add-form': formEl, '#item-name-input': name, '#item-qty-input': qty,
 +    '#item-cat-select': catSelect, '#autocomplete-dropdown': dropdown,
 +  };
-+  const container = { querySelector: (sel) => els[sel] ?? null, querySelectorAll: () => [], isConnected: true };
++  const container = { querySelector: (/** @type {any} */ sel) => els[sel] ?? null, querySelectorAll: () => [], isConnected: true };
 +  shopping.wireQuickAdd(container);
 +  shopping.wireAutocomplete(container);
 +  return {
 +    name, qty, catSelect, dropdown,
 +    /** Type into the name field and let the debounced request go out. */
-+    async type(value) { name.value = value; inputListeners.input(); await sleep(260); },
-+    key(key, extra = {}) { inputListeners.keydown({ key, preventDefault() {}, ...extra }); },
-+    submit: () => Promise.all((formListeners.submit ?? []).map((fn) => fn({ preventDefault() {} }))),
-+    chooseCategory(value) { catSelect.value = value; catListeners.change?.(); },
++    async type(/** @type {any} */ value) { name.value = value; inputListeners.input(); await sleep(260); },
++    key(/** @type {string} */ key, extra = {}) { inputListeners.keydown({ key, preventDefault() {}, ...extra }); },
++    submit: () => Promise.all((formListeners.submit ?? []).map((/** @type {any} */ fn) => fn({ preventDefault() {} }))),
++    chooseCategory(/** @type {any} */ value) { catSelect.value = value; catListeners.change?.(); },
 +  };
 +}
 +
@@ -1573,18 +1581,18 @@ index 00000000..06775de8
 +
 +test('loadItems takes the flag from the items response of that list', async () => {
 +  setup({ memoryOn: false });
-+  const answer = (extra) => ({
++  const answer = (/** @type {any} */ extra) => ({
 +    getWithSource: async () => ({ data: { data: [], list: LIST, categories: CATEGORIES, version: 1, ...extra }, fromCache: false }),
 +  });
-+  globalThis.__apiStub = answer({ item_memory: true });
++  /** @type {any} */ (globalThis).__apiStub = answer({ item_memory: true });
 +  await shopping.loadItems(LIST.id);
 +  assert.equal(memory.itemMemoryOn(LIST.id), true);
 +  assert.equal(memory.itemMemoryOn(6), false, 'another list knows nothing yet');
 +
-+  globalThis.__apiStub = answer({});
++  /** @type {any} */ (globalThis).__apiStub = answer({});
 +  await shopping.loadItems(LIST.id);
 +  assert.equal(memory.itemMemoryOn(LIST.id), false, 'a server without the memory turns it off again');
-+  delete globalThis.__apiStub;
++  delete /** @type {any} */ (globalThis).__apiStub;
 +});
 +
 +test('on: the request names the list; rows show the category and a forget button; names are escaped', async () => {
@@ -1607,7 +1615,7 @@ index 00000000..06775de8
 +
 +test('the forget button speaks English in an English UI', async () => {
 +  setup();
-+  globalThis.__locale = 'en-GB';
++  /** @type {any} */ (globalThis).__locale = 'en-GB';
 +  const f = form();
 +  await calls(() => f.type('kar'), {
 +    'GET /shopping/suggestions?q=kar&list_id=5': { data: [KAROTTEN], list_memory: true },
@@ -1629,7 +1637,7 @@ index 00000000..06775de8
 +    'GET /shopping/suggestions?q=kar&list_id=5': { data: [{ name: 'Äpfel rot', category: 'Obst', quantity: null }, KARTOFFELN], list_memory: true },
 +  });
 +  const [apfel, kartoffeln] = f.dropdown.rows;
-+  const evt = { preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; } };
++  const evt = /** @type {any} */ ({ preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; } });
 +  const log = await calls(() => apfel.forget.listeners.mousedown(evt), {
 +    'DELETE /shopping/5/suggestions?name=%C3%84pfel%20rot': { data: { removed: 1 } },
 +  });
@@ -1783,7 +1791,7 @@ index 00000000..06775de8
 +});
 diff --git a/test/test-fork-shopping-item-memory.js b/test/test-fork-shopping-item-memory.js
 new file mode 100644
-index 00000000..d8f92962
+index 00000000..6d150b32
 --- /dev/null
 +++ b/test/test-fork-shopping-item-memory.js
 @@ -0,0 +1,371 @@
@@ -1825,23 +1833,23 @@ index 00000000..d8f92962
 +  return d;
 +}
 +
-+function seed(d) {
++function seed(/** @type {any} */ d) {
 +  const user = Number(d.prepare(
 +    "INSERT INTO users (username, display_name, password_hash, role) VALUES (?, 'U', 'x', 'admin')"
 +  ).run(`u${Math.random()}`).lastInsertRowid);
-+  return (name) => Number(d.prepare('INSERT INTO shopping_lists (name, created_by) VALUES (?, ?)').run(name, user).lastInsertRowid);
++  return (/** @type {string} */ name) => Number(d.prepare('INSERT INTO shopping_lists (name, created_by) VALUES (?, ?)').run(name, user).lastInsertRowid);
 +}
 +
-+function add(d, listId, name, category = 'Sonstiges', quantity = null) {
++function add(/** @type {any} */ d, /** @type {number} */ listId, /** @type {string} */ name, category = 'Sonstiges', /** @type {string|null} */ quantity = null) {
 +  return Number(d.prepare('INSERT INTO shopping_items (list_id, name, category, quantity) VALUES (?, ?, ?, ?)')
 +    .run(listId, name, category, quantity).lastInsertRowid);
 +}
 +
-+function rows(d, listId) {
++function rows(/** @type {any} */ d, /** @type {number} */ listId) {
 +  return d.prepare(`
 +    SELECT name, category, quantity, use_count FROM fork_shopping_item_memory
 +    WHERE list_id = ? ORDER BY name
-+  `).all(listId).map((r) => ({ ...r }));
++  `).all(listId).map((/** @type {any} */ r) => ({ ...r }));
 +}
 +
 +const TRIGGERS = [
@@ -1856,7 +1864,7 @@ index 00000000..d8f92962
 +
 +test('the database of a fresh install has the categories the cases rely on', () => {
 +  const d = freshDb();
-+  const names = d.prepare('SELECT name FROM shopping_categories').all().map((r) => r.name);
++  const names = d.prepare('SELECT name FROM shopping_categories').all().map((/** @type {any} */ r) => r.name);
 +  for (const name of ['Sonstiges', 'Milchprodukte', 'Backwaren']) assert.ok(names.includes(name), name);
 +});
 +
@@ -1878,7 +1886,7 @@ index 00000000..d8f92962
 +  const L = seed(d)('A');
 +  add(d, L, '  Brot ', 'Backwaren');
 +  add(d, L, '   ');
-+  assert.deepEqual(rows(d, L).map((r) => r.name), ['Brot']);
++  assert.deepEqual(rows(d, L).map((/** @type {any} */ r) => r.name), ['Brot']);
 +});
 +
 +test('counts each time a name lands on the list again, not when it is ticked', () => {
@@ -1929,7 +1937,7 @@ index 00000000..d8f92962
 +  const L = seed(d)('A');
 +  const id = add(d, L, 'Buter', 'Milchprodukte');
 +  d.prepare("UPDATE shopping_items SET name = 'Butter' WHERE id = ?").run(id);
-+  assert.deepEqual(rows(d, L).map((r) => r.name), ['Buter', 'Butter']);
++  assert.deepEqual(rows(d, L).map((/** @type {any} */ r) => r.name), ['Buter', 'Butter']);
 +  assert.equal(rows(d, L)[1].category, 'Milchprodukte');
 +});
 +
@@ -1975,7 +1983,7 @@ index 00000000..d8f92962
 +test('backfills the items that exist at the first install, with the newest category', () => {
 +  const d = freshDb();
 +  const L = seed(d)('A');
-+  const stamp = (name, category, at) => d.prepare(
++  const stamp = (/** @type {string} */ name, /** @type {string} */ category, /** @type {string} */ at) => d.prepare(
 +    'INSERT INTO shopping_items (list_id, name, category, created_at) VALUES (?, ?, ?, ?)'
 +  ).run(L, name, category, at);
 +  stamp('Milch', 'Sonstiges', '2026-01-01T10:00:00Z');
@@ -2021,13 +2029,13 @@ index 00000000..d8f92962
 +  memory.installItemMemory(d);
 +  const inFile = d.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'fork_item_memory%'").get().n;
 +  assert.equal(inFile, 0);
-+  const onConnection = d.prepare("SELECT name FROM sqlite_temp_master WHERE type = 'trigger' ORDER BY name").all().map((r) => r.name);
++  const onConnection = d.prepare("SELECT name FROM sqlite_temp_master WHERE type = 'trigger' ORDER BY name").all().map((/** @type {any} */ r) => r.name);
 +  assert.deepEqual(onConnection, TRIGGERS);
 +});
 +
 +test('the app connection that db.js opened has the memory installed', () => {
 +  const app = dbmod.get();
-+  const onConnection = app.prepare("SELECT name FROM sqlite_temp_master WHERE type = 'trigger' ORDER BY name").all().map((r) => r.name);
++  const onConnection = app.prepare("SELECT name FROM sqlite_temp_master WHERE type = 'trigger' ORDER BY name").all().map((/** @type {any} */ r) => r.name);
 +  assert.deepEqual(onConnection, TRIGGERS, 'init() installs the memory');
 +  assert.equal(memory.itemMemoryActive(app), true);
 +});
@@ -2073,7 +2081,7 @@ index 00000000..d8f92962
 +test('the first install takes the newest category that is neither the default nor gone', () => {
 +  const d = freshDb();
 +  const L = seed(d)('A');
-+  const stamp = (name, category, at) => d.prepare(
++  const stamp = (/** @type {string} */ name, /** @type {string} */ category, /** @type {string} */ at) => d.prepare(
 +    'INSERT INTO shopping_items (list_id, name, category, created_at) VALUES (?, ?, ?, ?)'
 +  ).run(L, name, category, at);
 +  stamp('Milch', 'Milchprodukte', '2026-01-01T10:00:00Z');
@@ -2082,7 +2090,7 @@ index 00000000..d8f92962
 +  stamp('Brot', 'Alte Kategorie', '2026-02-01T10:00:00Z');
 +  stamp('Salz', 'Sonstiges', '2026-01-01T10:00:00Z');
 +  memory.installItemMemory(d);
-+  assert.deepEqual(rows(d, L).map((r) => [r.name, r.category]), [
++  assert.deepEqual(rows(d, L).map((/** @type {any} */ r) => [r.name, r.category]), [
 +    ['Brot', 'Backwaren'], ['Milch', 'Milchprodukte'], ['Salz', 'Sonstiges'],
 +  ]);
 +});
