@@ -13,12 +13,12 @@ scheme (e.g. What's Up Docker with `^2\.\d+\.\d+$`) keep working. Only
 
 ## Patches
 
-0001–0004 and 0007–0008 change only the Immich photo screensaver; 0005 changes
+0001–0004 and 0007–0009 change only the Immich photo screensaver; 0005 changes
 the CalDAV calendar sync; 0006 adds a per-list item memory to the shopping list.
 
 - `0001-screensaver-next-random-set.patch`: once the screensaver has shown
   every photo of its random set, it loads a new random set instead of
-  cycling the same one. No tracking of shown photos across sets. See
+  cycling the same one. 0009 keeps shown photos out of the next sets. See
   [discussion #2984](https://github.com/ulsklyc/yuvomi/discussions/2984).
 - `0002-screensaver-slide-seconds.patch`: how long a photo stays on screen.
 - `0003-screensaver-crossfade.patch`: the next photo fades in over the
@@ -85,6 +85,20 @@ the CalDAV calendar sync; 0006 adds a per-list item memory to the shopping list.
   next set on; with `SCREENSAVER_INFINITE=false` only after the screensaver
   was closed. While the button is active, upstream suites that compare the
   routes with the OpenAPI document or pin the photo answer differ by design.
+- `0009-screensaver-no-repeats.patch`: a photo does not come again until the
+  library has been shown. The server asks Immich for 1000 random photos per
+  set and passes on up to 30 that were not shown yet; once all of them were,
+  a new pass starts. A photo counts as shown when its image was delivered to
+  any device. Since each set is a random sample, a few photos can miss a pass.
+  A photo whose image Immich cannot deliver is skipped until the next pass or
+  a restart. The shown photos' IDs are kept in `screensaver-shown.txt` next to
+  the database; to start over, stop the server, delete the file and start it
+  again. If the file cannot be used, the list lives in memory only. Choosing
+  another album can start a new pass. Two devices running at the same time can
+  each show the same photo, and right after a new pass starts a recently shown
+  photo can come again. Near the end of a pass sets get smaller;
+  with `SCREENSAVER_INFINITE=false` such a small set is then cycled. Builds on
+  0007.
 
 Settings (server environment, e.g. in `.env`; a container restart applies
 them, invalid values fall back to the default and are logged once):
@@ -98,6 +112,7 @@ them, invalid values fall back to the default and are logged once):
 | `SHOPPING_ITEM_MEMORY` | `true` | `false`/`0`/`no`/`off` turns the item memory off: suggestions, categories and routes as upstream's (an existing table stays, unused) |
 | `IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID` | empty | ID of the Immich album whose photos the screensaver leaves out; empty = upstream behaviour. An invalid ID gives no screensaver |
 | `SCREENSAVER_HIDE_BUTTON` | `true` | `false`/`0`/`no`/`off` removes the hide button and its routes; without an exclusion album there is none either |
+| `SCREENSAVER_NO_REPEATS` | `true` | `false`/`0`/`no`/`off` draws every set at random from all photos, shown or not |
 
 Devices that ask for reduced motion get no fade in either case.
 

@@ -139,6 +139,12 @@ jobs:
             test/test-fork-screensaver-hide-ui.js \
             test/test-display-screensaver-switch.js
           node --test \
+            test/test-fork-screensaver-hide-routes.js \
+            test/test-fork-screensaver-no-repeats.js
+          # Patch 0009: switched off, the requests are the ones from before.
+          SCREENSAVER_NO_REPEATS=false node --test \
+            test/test-screensaver.js \
+            test/test-screensaver-display-route.js \
             test/test-fork-screensaver-exclude.js \
             test/test-fork-screensaver-hide-routes.js
 
@@ -199,7 +205,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.pick.outputs.version }}
             org.opencontainers.image.revision=${{ steps.src.outputs.sha }}
-            org.opencontainers.image.description=yuvomi ${{ steps.pick.outputs.version }} with patches: screensaver (next random set, slide interval, crossfade, exclusion album, hide button), CalDAV moves across accounts, shopping item memory per list
+            org.opencontainers.image.description=yuvomi ${{ steps.pick.outputs.version }} with patches: screensaver (next random set, slide interval, crossfade, exclusion album, hide button, no repeats), CalDAV moves across accounts, shopping item memory per list
           build-args: |
             APP_BUILD_REVISION=${{ steps.src.outputs.sha }}
           provenance: false

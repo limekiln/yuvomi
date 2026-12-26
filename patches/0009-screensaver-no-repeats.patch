@@ -1,0 +1,509 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: limekiln <24456286+limekiln@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 20:39:50 +0100
+Subject: [PATCH] feat(screensaver): no repeats until the library has been
+ shown (SCREENSAVER_NO_REPEATS, default on)
+
+---
+ server/routes/screensaver-shown.js       |  75 +++++
+ server/routes/screensaver.js             |  24 +-
+ test/test-fork-screensaver-no-repeats.js | 340 +++++++++++++++++++++++
+ 3 files changed, 435 insertions(+), 4 deletions(-)
+ create mode 100644 server/routes/screensaver-shown.js
+ create mode 100644 test/test-fork-screensaver-no-repeats.js
+
+diff --git a/server/routes/screensaver-shown.js b/server/routes/screensaver-shown.js
+new file mode 100644
+index 00000000..03d841be
+--- /dev/null
++++ b/server/routes/screensaver-shown.js
+@@ -0,0 +1,75 @@
++/**
++ * Fork: which screensaver photos were already shown, so none comes again before
++ * the offered photos run out. The IDs live in memory and in a text file next to
++ * the database, one per line. A file problem never fails a request: it is
++ * logged once, after that the list is kept in memory only.
++ */
++import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
++import path from 'node:path';
++
++/** Null without a database file: then there is no list file either. */
++export function shownFile(dbPath) {
++  if (!dbPath || dbPath === ':memory:') return null;
++  return path.join(path.dirname(dbPath), 'screensaver-shown.txt');
++}
++
++export function createShownPhotos({ file, uuid, log }) {
++  const shown = new Set();
++  // Photos Immich has no image for: skipped until the next pass, never written.
++  const failed = new Set();
++  let useFile = Boolean(file);
++  let loaded = false;
++  let needsNewline = false;
++
++  function onFile(action) {
++    if (!useFile) return;
++    try {
++      action();
++    } catch (error) {
++      useFile = false;
++      log.warn('Could not use the list of shown screensaver photos; keeping it in memory only:', error.message);
++    }
++  }
++
++  function load() {
++    if (loaded) return;
++    loaded = true;
++    onFile(() => {
++      let text;
++      try {
++        text = readFileSync(file, 'utf8');
++      } catch (error) {
++        if (error.code === 'ENOENT') return;
++        throw error;
++      }
++      for (const line of text.split('\n')) if (uuid.test(line)) shown.add(line);
++      needsNewline = text !== '' && !text.endsWith('\n');
++    });
++  }
++
++  return {
++    /** When none of the offered photos is left, a new pass starts with them. */
++    unseen(assets) {
++      load();
++      const left = assets.filter((asset) => !shown.has(asset.id) && !failed.has(asset.id));
++      if (left.length || !assets.length) return left;
++      shown.clear();
++      failed.clear();
++      needsNewline = false;
++      onFile(() => writeFileSync(file, '', { mode: 0o600 }));
++      return assets;
++    },
++    markShown(id) {
++      load();
++      if (shown.has(id)) return;
++      shown.add(id);
++      onFile(() => {
++        appendFileSync(file, `${needsNewline ? '\n' : ''}${id}\n`, { mode: 0o600 });
++        needsNewline = false;
++      });
++    },
++    markFailed(id) {
++      failed.add(id);
++    },
++  };
++}
+diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
+index 62e44411..320058cb 100644
+--- a/server/routes/screensaver.js
++++ b/server/routes/screensaver.js
+@@ -9,12 +9,18 @@ import { validateRequest } from '../api/validate-request.ts';
+ import { safeRequest } from '../utils/http.js';
+ import { homeTargetLookup } from '../utils/ssrf.js';
+ import { registerHideRoutes } from './screensaver-hide.js';
++import { createShownPhotos, shownFile } from './screensaver-shown.js';
+ 
+ const router = express.Router();
+ const log = createLogger('Screensaver');
+ // One pattern for the route and for the display gate in front of it
+ // (display-scopes.js), so the two cannot drift apart.
+ const UUID_RE = SCREENSAVER_PHOTO_ID;
++// Fork: no repeats (SCREENSAVER_NO_REPEATS). Immich is asked for many random
++// photos, so that enough are left once the shown ones are dropped.
++const shownPhotos = createShownPhotos({ file: shownFile(process.env.DB_PATH), uuid: UUID_RE, log });
++const SEARCH_SIZE = 1000;
++const BATCH_SIZE = 30;
+ 
+ function config() {
+   const cfgGet = (key) => db.get().prepare('SELECT value FROM sync_config WHERE key = ?').get(key)?.value || '';
+@@ -238,15 +244,18 @@ router.get('/photos', validateRequest(), async (_req, res) => {
+   if (cfg.excludeInvalid) return res.status(502).json({ error: 'Immich is unavailable.', code: 502 });
+ 
+   try {
++    const noRepeats = flagOn('SCREENSAVER_NO_REPEATS');
+     const response = await immichFetch(immichUrl(cfg.baseUrl, '/search/random'), {
+       method: 'POST',
+       headers: { 'content-type': 'application/json', 'x-api-key': cfg.apiKey },
+-      body: JSON.stringify(searchBody(cfg, 30)),
++      body: JSON.stringify(searchBody(cfg, noRepeats ? SEARCH_SIZE : BATCH_SIZE)),
+     });
+     if (!response.ok) throw new Error(`Immich returned ${response.status}`);
+     const assets = response.json();
+-    const photos = (Array.isArray(assets) ? assets : [])
+-      .filter((asset) => UUID_RE.test(asset?.id))
++    const found = (Array.isArray(assets) ? assets : [])
++      .filter((asset) => UUID_RE.test(asset?.id));
++    // Fork: only photos not yet shown.
++    const photos = (noRepeats ? shownPhotos.unseen(found).slice(0, BATCH_SIZE) : found)
+       .map((asset) => ({
+         id: asset.id,
+         takenAt: asset.localDateTime || asset.fileCreatedAt || null,
+@@ -277,14 +286,21 @@ router.get('/photos/:id', validateRequest(), async (req, res) => {
+     const response = await immichFetch(immichUrl(cfg.baseUrl, `/assets/${req.params.id}/thumbnail?size=preview`), {
+       headers: { 'x-api-key': cfg.apiKey },
+     });
+-    if (!response.ok) throw new Error(`Immich returned ${response.status}`);
+     const contentType = response.headers.get('content-type') || '';
++    // Fork: a photo Immich has no image for is skipped for the rest of the
++    // pass; 401 and 403 are about the API key, not about the photo.
++    const noRepeats = flagOn('SCREENSAVER_NO_REPEATS');
++    const noImage = !response.ok || !contentType.startsWith('image/');
++    if (noRepeats && noImage && response.status !== 401 && response.status !== 403) shownPhotos.markFailed(req.params.id);
++    if (!response.ok) throw new Error(`Immich returned ${response.status}`);
+     if (!contentType.startsWith('image/')) throw new Error('Immich returned a non-image response');
+     res.set('Content-Type', contentType);
+     // Familienfotos bleiben nicht als Kopie im Browser-Cache des Geraets
+     // liegen; der Schoner holt jedes Foto bei Bedarf neu.
+     res.set('Cache-Control', 'no-store');
+     res.send(response.bytes);
++    // Fork: a client that is gone has not shown the photo.
++    if (noRepeats && !res.destroyed) shownPhotos.markShown(req.params.id);
+   } catch (error) {
+     log.warn('Could not proxy Immich thumbnail:', error.message);
+     res.status(502).end();
+diff --git a/test/test-fork-screensaver-no-repeats.js b/test/test-fork-screensaver-no-repeats.js
+new file mode 100644
+index 00000000..3b803074
+--- /dev/null
++++ b/test/test-fork-screensaver-no-repeats.js
+@@ -0,0 +1,340 @@
++/**
++ * Test: screensaver without repeats (fork)
++ * Purpose: a delivered photo is remembered in memory and in a file next to the
++ *          database and is not offered again before the offered photos run
++ *          out. SCREENSAVER_NO_REPEATS=false gives the old request and records
++ *          nothing. Immich is a stub - no request leaves this machine.
++ * Run: node --test test/test-fork-screensaver-no-repeats.js
++ */
++
++import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import path from 'node:path';
++
++const folder = mkdtempSync(path.join(tmpdir(), 'no-repeats-'));
++process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-secret';
++process.env.DB_PATH = path.join(folder, 'yuvomi.db');
++// A real database file logs every migration at info level.
++process.env.LOG_LEVEL = 'warn';
++
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { createServer } from 'node:http';
++import express from 'express';
++
++const { default: screensaverRouter } = await import('../server/routes/screensaver.js');
++const { createShownPhotos, shownFile } = await import('../server/routes/screensaver-shown.js');
++const { SCREENSAVER_PHOTO_ID } = await import('../server/display-scopes.js');
++
++// Lets a test watch the next request on the server side.
++let watchResponse = null;
++const app = express();
++app.use(express.json());
++app.use((req, res, next) => {
++  req.authUserId = 1;
++  req.authRole = 'admin';
++  watchResponse?.(res);
++  next();
++});
++app.use('/api/v1/screensaver', screensaverRouter);
++const server = app.listen(0, '127.0.0.1');
++const baseUrl = await new Promise((r) => server.on('listening', () => r(`http://127.0.0.1:${server.address().port}`)));
++
++// A local stand-in for Immich: the random search and the thumbnails.
++let searchBodies = [];
++let offered = [];
++let searchStatus = 200;
++/** Thumbnail answers that differ from a JPEG, by photo ID. */
++const thumbnails = new Map();
++const immich = createServer(async (req, res) => {
++  const thumbnail = /^\/api\/assets\/([^/]+)\/thumbnail/.exec(req.url);
++  if (thumbnail) {
++    const answer = thumbnails.get(thumbnail[1]) ?? {};
++    await answer.hold?.();
++    if (answer.drop) return req.socket.destroy();
++    res.writeHead(answer.status ?? 200, { 'content-type': answer.type ?? 'image/jpeg' });
++    return res.end('bytes');
++  }
++  let body = '';
++  for await (const chunk of req) body += chunk;
++  searchBodies.push(JSON.parse(body));
++  res.writeHead(searchStatus, { 'content-type': 'application/json' });
++  return res.end(JSON.stringify(offered.map((id) => ({ id, exifInfo: {} }))));
++});
++await new Promise((r) => { immich.listen(0, '127.0.0.1', r); });
++test.after(() => {
++  server.close();
++  immich.closeAllConnections();
++  immich.close();
++  rmSync(folder, { recursive: true, force: true });
++});
++
++process.env.IMMICH_URL = `http://127.0.0.1:${immich.address().port}`;
++process.env.IMMICH_API_KEY = 'secret-key';
++delete process.env.IMMICH_SCREENSAVER_ALBUM_ID;
++delete process.env.IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID;
++delete process.env.SCREENSAVER_NO_REPEATS;
++
++const LIST = path.join(folder, 'screensaver-shown.txt');
++const ALBUM = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
++
++// The router has one list for the whole file, so every case takes new IDs.
++let lastId = 0;
++const newIds = (count) => Array.from({ length: count }, () => {
++  lastId += 1;
++  return `00000000-0000-4000-8000-${String(lastId).padStart(12, '0')}`;
++});
++
++function lines(file = LIST) {
++  try {
++    return readFileSync(file, 'utf8').split('\n').filter(Boolean);
++  } catch (error) {
++    if (error.code === 'ENOENT') return [];
++    throw error;
++  }
++}
++
++async function photos() {
++  const res = await fetch(`${baseUrl}/api/v1/screensaver/photos`);
++  assert.equal(res.status, 200);
++  return (await res.json()).data.photos.map((photo) => photo.id);
++}
++
++async function fetchPhoto(id) {
++  const res = await fetch(`${baseUrl}/api/v1/screensaver/photos/${id}`);
++  await res.arrayBuffer();
++  return res.status;
++}
++
++async function withEnv(name, value, fn) {
++  process.env[name] = value;
++  try {
++    return await fn();
++  } finally {
++    delete process.env[name];
++  }
++}
++
++const list = (file, log = { warn: () => assert.fail('unexpected log line') }) =>
++  createShownPhotos({ file, uuid: SCREENSAVER_PHOTO_ID, log });
++const assets = (ids) => ids.map((id) => ({ id }));
++const unseenIds = (shown, ids) => shown.unseen(assets(ids)).map((asset) => asset.id);
++
++test('the list lies next to the database, and nowhere without a database file', () => {
++  assert.equal(shownFile('/data/yuvomi.db'), '/data/screensaver-shown.txt');
++  assert.equal(shownFile(undefined), null);
++  assert.equal(shownFile(':memory:'), null);
++});
++
++test('1000 photos are requested and at most 30 passed on', async () => {
++  offered = newIds(50);
++  searchBodies = [];
++  assert.deepEqual(await photos(), offered.slice(0, 30));
++  assert.deepEqual(searchBodies, [{ size: 1000, type: 'IMAGE' }]);
++});
++
++test('with an exclusion album the same filter asks for 1000', async () => {
++  offered = newIds(1);
++  searchBodies = [];
++  await withEnv('IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID', ALBUM, photos);
++  assert.deepEqual(searchBodies, [{
++    size: 1000,
++    filter: { type: { eq: 'IMAGE' }, trashedAt: { eq: null }, albumIds: { none: [ALBUM] } },
++  }]);
++});
++
++test('delivered photos are not offered again and are written to the file', async () => {
++  offered = newIds(30);
++  const before = lines();
++  const fetched = [offered[2], offered[7], offered[29]];
++  for (const id of fetched) assert.equal(await fetchPhoto(id), 200);
++  assert.deepEqual(await photos(), offered.filter((id) => !fetched.includes(id)));
++  assert.deepEqual(lines(), [...before, ...fetched]);
++});
++
++test('a photo fetched twice is written once', async () => {
++  const [id] = newIds(1);
++  await fetchPhoto(id);
++  await fetchPhoto(id);
++  assert.equal(lines().filter((line) => line === id).length, 1);
++});
++
++test('SCREENSAVER_NO_REPEATS=false: 30 requested, nothing left out or recorded', async (t) => {
++  t.mock.method(console, 'warn', () => {});
++  offered = newIds(3);
++  const [shown, fetched, broken] = offered;
++  await fetchPhoto(shown);
++  const before = readFileSync(LIST, 'utf8');
++  thumbnails.set(broken, { status: 404 });
++  await withEnv('SCREENSAVER_NO_REPEATS', 'false', async () => {
++    searchBodies = [];
++    assert.deepEqual(await photos(), offered);
++    assert.deepEqual(searchBodies, [{ size: 30, type: 'IMAGE' }]);
++    assert.equal(await fetchPhoto(fetched), 200);
++    assert.equal(await fetchPhoto(broken), 502);
++  });
++  assert.equal(readFileSync(LIST, 'utf8'), before);
++  assert.deepEqual(await photos(), [fetched, broken]);
++});
++
++for (const [name, answer] of [
++  ['404', { status: 404 }],
++  ['500', { status: 500 }],
++  ['a non-image', { type: 'text/html' }],
++]) {
++  test(`thumbnail answers ${name}: left out for this pass, not written`, async (t) => {
++    t.mock.method(console, 'warn', () => {});
++    offered = newIds(2);
++    const [broken, fine] = offered;
++    thumbnails.set(broken, answer);
++    const before = lines();
++    assert.equal(await fetchPhoto(broken), 502);
++    assert.deepEqual(lines(), before);
++    assert.deepEqual(await photos(), [fine]);
++  });
++}
++
++for (const [name, answer] of [
++  ['thumbnail answers 401', { status: 401 }],
++  ['thumbnail answers 403', { status: 403 }],
++  ['the connection fails', { drop: true }],
++]) {
++  test(`${name}: the photo is offered again`, async (t) => {
++    t.mock.method(console, 'warn', () => {});
++    offered = newIds(2);
++    thumbnails.set(offered[0], answer);
++    const before = lines();
++    assert.equal(await fetchPhoto(offered[0]), 502);
++    assert.deepEqual(lines(), before);
++    assert.deepEqual(await photos(), offered);
++  });
++}
++
++test('a photo for a client that is gone is not recorded', async () => {
++  const [id] = newIds(1);
++  const before = lines();
++  let release;
++  let asked;
++  const atImmich = new Promise((r) => { asked = r; });
++  thumbnails.set(id, { hold: () => new Promise((r) => { release = r; asked(); }) });
++  let closed;
++  let sent;
++  const clientGone = new Promise((r) => { closed = r; });
++  const answered = new Promise((r) => { sent = r; });
++  watchResponse = (res) => {
++    watchResponse = null;
++    res.on('close', closed);
++    const send = res.send.bind(res);
++    res.send = (body) => { const result = send(body); setImmediate(sent); return result; };
++  };
++  const abort = new AbortController();
++  const request = fetch(`${baseUrl}/api/v1/screensaver/photos/${id}`, { signal: abort.signal });
++  await atImmich;
++  abort.abort();
++  await assert.rejects(request, { name: 'AbortError' });
++  await clientGone;
++  release();
++  await answered;
++  assert.deepEqual(lines(), before);
++});
++
++test('the last photo not yet shown has failed: a new pass with all of them', async (t) => {
++  t.mock.method(console, 'warn', () => {});
++  offered = newIds(2);
++  const [fine, broken] = offered;
++  thumbnails.set(broken, { status: 404 });
++  await fetchPhoto(fine);
++  await fetchPhoto(broken);
++  assert.deepEqual(await photos(), offered);
++  assert.deepEqual(lines(), []);
++  assert.deepEqual(await photos(), offered);
++});
++
++test('all offered photos shown: they are returned and the file is emptied', async () => {
++  offered = newIds(2);
++  for (const id of offered) await fetchPhoto(id);
++  assert.deepEqual(await photos(), offered);
++  assert.equal(readFileSync(LIST, 'utf8'), '');
++});
++
++test('a small library: three rounds without an empty answer or a repeat in a round', async () => {
++  offered = newIds(5);
++  for (let round = 0; round < 3; round += 1) {
++    const seen = [];
++    for (const count of [2, 3]) {
++      const batch = await photos();
++      assert.equal(batch.length, offered.length - seen.length);
++      for (const id of batch.slice(0, count)) {
++        await fetchPhoto(id);
++        seen.push(id);
++      }
++    }
++    assert.deepEqual(seen.toSorted(), offered);
++  }
++});
++
++test('an empty or failed search keeps the list', async (t) => {
++  t.mock.method(console, 'warn', () => {});
++  offered = newIds(1);
++  await fetchPhoto(offered[0]);
++  const before = readFileSync(LIST, 'utf8');
++  offered = [];
++  assert.deepEqual(await photos(), []);
++  searchStatus = 500;
++  try {
++    assert.equal((await fetch(`${baseUrl}/api/v1/screensaver/photos`)).status, 502);
++  } finally {
++    searchStatus = 200;
++  }
++  assert.equal(readFileSync(LIST, 'utf8'), before);
++});
++
++test('a restart reads the file', () => {
++  const file = path.join(folder, 'restart.txt');
++  const [first, second] = newIds(2);
++  list(file).markShown(first);
++  assert.deepEqual(unseenIds(list(file), [first, second]), [second]);
++});
++
++test('broken lines in the file are ignored', () => {
++  const file = path.join(folder, 'broken.txt');
++  const [valid, other] = newIds(2);
++  writeFileSync(file, `\ngarbage\n${valid}\n`);
++  const shown = list(file);
++  assert.deepEqual(unseenIds(shown, ['garbage', valid, other]), ['garbage', other]);
++});
++
++test('a last line without a newline: the next ID gets its own line', () => {
++  const file = path.join(folder, 'unfinished.txt');
++  const [first, second, third] = newIds(3);
++  writeFileSync(file, first);
++  const shown = list(file);
++  shown.markShown(second);
++  shown.markShown(third);
++  assert.equal(readFileSync(file, 'utf8'), `${first}\n${second}\n${third}\n`);
++});
++
++test('a new file has mode 600', () => {
++  const file = path.join(folder, 'mode.txt');
++  list(file).markShown(newIds(1)[0]);
++  assert.equal(statSync(file).mode & 0o777, 0o600);
++});
++
++for (const [name, file] of [
++  ['the file cannot be read', path.join(folder, 'a-directory')],
++  ['the file cannot be written', path.join(folder, 'no-such-folder', 'list.txt')],
++]) {
++  test(`${name}: memory only, one log line`, (t) => {
++    if (name.endsWith('read')) mkdirSync(file);
++    const warn = t.mock.fn();
++    const shown = list(file, { warn });
++    const [first, second] = newIds(2);
++    assert.deepEqual(unseenIds(shown, [first, second]), [first, second]);
++    shown.markShown(first);
++    assert.deepEqual(unseenIds(shown, [first, second]), [second]);
++    shown.markShown(second);
++    assert.deepEqual(unseenIds(shown, [first, second]), [first, second]);
++    shown.markShown(first);
++    assert.equal(warn.mock.callCount(), 1);
++  });
++}
