@@ -13,7 +13,7 @@ scheme (e.g. What's Up Docker with `^2\.\d+\.\d+$`) keep working. Only
 
 ## Patches
 
-0001–0004 and 0007–0009 change only the Immich photo screensaver; 0005 changes
+0001–0004 and 0007–0010 change only the Immich photo screensaver; 0005 changes
 the CalDAV calendar sync; 0006 adds a per-list item memory to the shopping list.
 
 - `0001-screensaver-next-random-set.patch`: once the screensaver has shown
@@ -99,6 +99,11 @@ the CalDAV calendar sync; 0006 adds a per-list item memory to the shopping list.
   photo can come again. Near the end of a pass sets get smaller;
   with `SCREENSAVER_INFINITE=false` such a small set is then cycled. Builds on
   0007.
+- `0010-screensaver-skip-broken.patch`: a photo that cannot be loaded (e.g. a
+  damaged file Immich has no preview for) is skipped and the next one follows
+  at once; upstream closes the screensaver. Three failures in a row still
+  close it (Immich down, display switched off), and it starts again after the
+  idle time.
 
 Settings (server environment, e.g. in `.env`; a container restart applies
 them, invalid values fall back to the default and are logged once):
@@ -113,6 +118,7 @@ them, invalid values fall back to the default and are logged once):
 | `IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID` | empty | ID of the Immich album whose photos the screensaver leaves out; empty = upstream behaviour. An invalid ID gives no screensaver |
 | `SCREENSAVER_HIDE_BUTTON` | `true` | `false`/`0`/`no`/`off` removes the hide button and its routes; without an exclusion album there is none either |
 | `SCREENSAVER_NO_REPEATS` | `true` | `false`/`0`/`no`/`off` draws every set at random from all photos, shown or not |
+| `SCREENSAVER_SKIP_BROKEN` | `true` | `false`/`0`/`no`/`off` closes the screensaver when one photo cannot be loaded (upstream behaviour) |
 
 Devices that ask for reduced motion get no fade in either case.
 

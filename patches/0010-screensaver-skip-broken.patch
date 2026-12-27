@@ -1,0 +1,339 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: limekiln <24456286+limekiln@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 00:17:57 +0100
+Subject: [PATCH] feat(screensaver): skip a photo that cannot be loaded
+ (SCREENSAVER_SKIP_BROKEN, default on)
+
+One broken photo closed the screensaver. Now the next photo follows at once; three failures in a row still close it.
+---
+ public/components/photo-screensaver.ts       |  11 ++
+ server/routes/screensaver.js                 |   3 +
+ test/test-fork-screensaver-skip-broken-ui.js | 195 +++++++++++++++++++
+ test/test-fork-screensaver-skip-broken.js    |  59 ++++++
+ 4 files changed, 268 insertions(+)
+ create mode 100644 test/test-fork-screensaver-skip-broken-ui.js
+ create mode 100644 test/test-fork-screensaver-skip-broken.js
+
+diff --git a/public/components/photo-screensaver.ts b/public/components/photo-screensaver.ts
+index 79198e58..47dc7ae0 100644
+--- a/public/components/photo-screensaver.ts
++++ b/public/components/photo-screensaver.ts
+@@ -34,6 +34,8 @@ function slideMs(data: { slideSeconds?: unknown } | undefined): number {
+ // fade late still fades over a photo, not over black; below the 5 s minimum
+ // slide. If the next photo comes first anyway, the guard in show() keeps it.
+ const FADE_MS = 3_000;
++// Fork: this many photos in a row that cannot be loaded close the screensaver.
++const MAX_FAILED = 3;
+ 
+ type Timer = ReturnType<typeof setTimeout> | undefined;
+ type Photo = { id: string; takenAt?: string | null; city?: string | null; country?: string | null };
+@@ -170,8 +172,16 @@ async function start(): Promise<boolean> {
+     // screensaver was showing (#1766) - or one Immich no longer has: take the
+     // overlay down instead of leaving a black screen with only the text
+     // moving over it, and knock again after the next idle period.
++    // Fork: with skipBroken a single broken photo is skipped; only several in
++    // a row mean one of the above.
++    let failed = 0;
+     image.onerror = () => {
+       if (currentRun !== run) return;
++      failed += 1;
++      if (payload.data.skipBroken === true && failed < MAX_FAILED) {
++        show();
++        return;
++      }
+       stop();
+       rearm();
+     };
+@@ -303,6 +313,7 @@ async function start(): Promise<boolean> {
+       };
+       next.onload = () => {
+         if (currentRun !== run || !overlay) return;
++        failed = 0;
+         next.classList.add('photo-screensaver__front', 'photo-screensaver__visible');
+         current.classList.remove('photo-screensaver__front');
+         front = next;
+diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
+index 20177ff2..e6ea5b57 100644
+--- a/server/routes/screensaver.js
++++ b/server/routes/screensaver.js
+@@ -78,11 +78,14 @@ function flagOn(name) {
+ // SCREENSAVER_CROSSFADE: fade the next photo in over the current one.
+ // SCREENSAVER_INFINITE: load a new random set once the current one has been
+ // shown; off = cycle the first set until the screensaver closes (upstream).
++// SCREENSAVER_SKIP_BROKEN: go on with the next photo when one cannot be
++// loaded; off = close the screensaver (upstream).
+ function displaySettings() {
+   return {
+     slideSeconds: slideSeconds(),
+     crossfade: flagOn('SCREENSAVER_CROSSFADE'),
+     infinite: flagOn('SCREENSAVER_INFINITE'),
++    skipBroken: flagOn('SCREENSAVER_SKIP_BROKEN'),
+   };
+ }
+ 
+diff --git a/test/test-fork-screensaver-skip-broken-ui.js b/test/test-fork-screensaver-skip-broken-ui.js
+new file mode 100644
+index 00000000..6d20222f
+--- /dev/null
++++ b/test/test-fork-screensaver-skip-broken-ui.js
+@@ -0,0 +1,195 @@
++/**
++ * Test: the screensaver skips a photo that cannot be loaded (fork, browser part)
++ * Purpose: With `skipBroken: true` in the opening answer, a photo that fails
++ *          to load is replaced by the next one at once, while the photo in
++ *          front stays. Three failures in a row close the screensaver (the
++ *          display was switched off, Immich is down); a loaded photo starts
++ *          the count again. Without the field one failure closes it, as
++ *          upstream.
++ * Run: node --loader ./test/test-browser-loader.mjs --test test/test-fork-screensaver-skip-broken-ui.js
++ */
++
++import test, { mock } from 'node:test';
++import assert from 'node:assert/strict';
++
++const SLIDE_MS = 20_000;
++const IDLE_MS = 300_000;
++/** @type {Record<string, Function[]>} */
++const listeners = {};
++/** @type {any[]} */
++const requests = [];
++// Every photo asked for, with the image it went into.
++/** @type {any[]} */
++const images = [];
++
++/**
++ * @param {string} tag
++ * @returns {any}
++ */
++function makeElement(tag) {
++  const classes = new Set();
++  let src = '';
++  return {
++    tag,
++    className: '',
++    dataset: {},
++    children: [],
++    classList: {
++      add: (/** @type {string[]} */ ...names) => names.forEach((name) => classes.add(name)),
++      remove: (/** @type {string[]} */ ...names) => names.forEach((name) => classes.delete(name)),
++      contains: (/** @type {string} */ name) => classes.has(name),
++    },
++    get src() { return src; },
++    set src(value) { src = value; images.push(this); },
++    setAttribute() {},
++    append(/** @type {any[]} */ ...nodes) { this.children.push(...nodes); },
++    remove() {},
++  };
++}
++
++const body = {
++  children: /** @type {any[]} */ ([]),
++  append(/** @type {any} */ node) {
++    this.children.push(node);
++    node.remove = () => { this.children = this.children.filter((child) => child !== node); };
++  },
++};
++
++const flush = () => new Promise((resolve) => setImmediate(resolve));
++const overlay = () => body.children.find((node) => node.className === 'photo-screensaver');
++const lastId = () => images.at(-1).src.split('/').pop();
++const inFront = (/** @type {any} */ image) => image.classList.contains('photo-screensaver__front');
++const answer = (/** @type {string[]} */ ids, extra = {}) => ({
++  data: { enabled: true, photos: ids.map((id) => ({ id })), skipBroken: true, ...extra },
++});
++const gesture = () => {
++  for (const handler of listeners.pointerdown) handler({ preventDefault() {}, stopImmediatePropagation() {} });
++};
++
++mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
++mock.method(Math, 'random', () => 0);
++globalThis.window = /** @type {any} */ ({
++  addEventListener: (/** @type {string} */ name, /** @type {Function} */ handler) => { (listeners[name] ||= []).push(handler); },
++  yuvomi: { showToast() {} },
++});
++globalThis.document = /** @type {any} */ ({
++  documentElement: { dataset: {}, hasAttribute: () => false, getAttribute: () => null, setAttribute() {} },
++  body,
++  hidden: false,
++  createElement: makeElement,
++  addEventListener() {},
++  querySelectorAll: () => [],
++});
++globalThis.localStorage = /** @type {any} */ ({ getItem: () => null, setItem() {}, removeItem() {} });
++globalThis.MutationObserver = /** @type {any} */ (class { observe() {} });
++/** @type {any} */ (globalThis).__apiStub = {
++  get: (/** @type {string} */ path) => new Promise((resolve, reject) => { requests.push({ path, resolve, reject }); }),
++};
++
++const component = await import('../public/components/photo-screensaver.ts');
++component.armScreensaver();
++
++async function openWith(/** @type {any} */ payload) {
++  gesture();
++  requests.length = 0;
++  images.length = 0;
++  mock.timers.tick(IDLE_MS);
++  assert.equal(requests.length, 1, 'the idle start asks for photos');
++  requests[0].resolve(payload);
++  await flush();
++  assert.ok(overlay(), 'the screensaver is showing');
++}
++
++async function nextSlide() {
++  mock.timers.tick(SLIDE_MS);
++  await flush();
++}
++
++/** The photo asked for last cannot be loaded. */
++async function fail() {
++  images.at(-1).onerror();
++  await flush();
++}
++
++test('a broken photo is skipped at once and the one in front stays', async () => {
++  await openWith(answer(['a1', 'broken', 'a3']));
++  const first = images.at(-1);
++  first.onload();
++  await nextSlide();
++  assert.equal(lastId(), 'broken');
++  await fail();
++  assert.ok(overlay(), 'still showing');
++  assert.equal(lastId(), 'a3', 'the next photo, without waiting for the next slide');
++  assert.ok(inFront(first), 'the last good photo stays until it has loaded');
++  images.at(-1).onload();
++  assert.ok(inFront(images.at(-1)));
++  assert.equal(requests.length, 1);
++  gesture();
++});
++
++test('a broken first photo is skipped as well', async () => {
++  await openWith(answer(['broken', 'a2']));
++  await fail();
++  assert.ok(overlay());
++  assert.equal(lastId(), 'a2');
++  gesture();
++});
++
++test('a broken last photo of the set asks for the next set', async () => {
++  await openWith(answer(['a1', 'broken']));
++  images.at(-1).onload();
++  await nextSlide();
++  await fail();
++  assert.equal(requests.length, 2);
++  requests[1].resolve(answer(['b1']));
++  await flush();
++  assert.equal(lastId(), 'b1');
++  gesture();
++});
++
++test('three failures in a row close it, and it starts again after one idle period', async () => {
++  await openWith(answer(['a1', 'a2', 'a3', 'a4', 'a5']));
++  images.at(-1).onload();
++  await nextSlide();
++  await fail();
++  await fail();
++  assert.ok(overlay(), 'two failures are skipped');
++  await fail();
++  assert.equal(overlay(), undefined, 'the third closes');
++  assert.equal(images.length, 4, 'and asks for no further photo');
++  mock.timers.tick(IDLE_MS - 1);
++  assert.equal(requests.length, 1);
++  mock.timers.tick(1);
++  assert.equal(requests.length, 2);
++  gesture();
++});
++
++test('a photo that loads starts the count again', async () => {
++  await openWith(answer(['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7']));
++  await fail();
++  await fail();
++  images.at(-1).onload();
++  await nextSlide();
++  await fail();
++  await fail();
++  assert.ok(overlay(), 'two and two are not three in a row');
++  gesture();
++});
++
++test('a failure after the screensaver closed changes nothing', async () => {
++  await openWith(answer(['a1', 'a2']));
++  gesture();
++  await fail();
++  assert.equal(overlay(), undefined);
++  assert.equal(images.length, 1, 'no photo is asked for');
++});
++
++for (const skipBroken of [false, undefined]) {
++  test(`skipBroken ${skipBroken}: one failure closes it, as upstream`, async () => {
++    await openWith(answer(['a1', 'a2'], { skipBroken }));
++    await fail();
++    assert.equal(overlay(), undefined);
++    assert.equal(images.length, 1);
++    gesture();
++  });
++}
+diff --git a/test/test-fork-screensaver-skip-broken.js b/test/test-fork-screensaver-skip-broken.js
+new file mode 100644
+index 00000000..68b81065
+--- /dev/null
++++ b/test/test-fork-screensaver-skip-broken.js
+@@ -0,0 +1,59 @@
++/**
++ * Test: SCREENSAVER_SKIP_BROKEN reaches the browser (fork)
++ * Purpose: The photo list says whether the screensaver skips a photo that
++ *          cannot be loaded: on by default, off with false/0/no/off, and an
++ *          unclear value keeps it on. Immich is a stub - no request leaves
++ *          this machine.
++ * Run: node --test test/test-fork-screensaver-skip-broken.js
++ */
++
++process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-secret';
++process.env.DB_PATH = ':memory:';
++
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { createServer } from 'node:http';
++// @ts-expect-error express 5 ships no type declarations (TS7016)
++import express from 'express';
++
++const portOf = (/** @type {import('node:http').Server} */ server) => /** @type {import('node:net').AddressInfo} */ (server.address()).port;
++
++const immich = createServer((req, res) => {
++  req.resume();
++  res.writeHead(200, { 'content-type': 'application/json' });
++  res.end(JSON.stringify([{ id: '11111111-1111-4111-8111-111111111111' }]));
++});
++await new Promise((r) => { immich.listen(0, '127.0.0.1', () => r(null)); });
++process.env.IMMICH_URL = `http://127.0.0.1:${portOf(immich)}`;
++process.env.IMMICH_API_KEY = 'key';
++
++const { default: screensaverRouter } = await import('../server/routes/screensaver.js');
++const app = express();
++app.use('/api/v1/screensaver', screensaverRouter);
++const server = app.listen(0, '127.0.0.1');
++await new Promise((r) => { server.on('listening', () => r(null)); });
++test.after(() => {
++  server.close();
++  immich.closeAllConnections();
++  immich.close();
++});
++
++async function skipBroken(/** @type {string|undefined} */ value) {
++  if (value === undefined) delete process.env.SCREENSAVER_SKIP_BROKEN;
++  else process.env.SCREENSAVER_SKIP_BROKEN = value;
++  const res = await fetch(`http://127.0.0.1:${portOf(server)}/api/v1/screensaver/photos`);
++  assert.equal(res.status, 200);
++  return (await res.json()).data.skipBroken;
++}
++
++test('on by default and with an unclear value', async () => {
++  for (const value of [undefined, '', 'true', '1', 'on', 'maybe']) {
++    assert.equal(await skipBroken(value), true, `"${value}" -> on`);
++  }
++});
++
++test('off with false, 0, no and off', async () => {
++  for (const value of ['false', '0', 'NO', ' off ']) {
++    assert.equal(await skipBroken(value), false, `"${value}" -> off`);
++  }
++});
