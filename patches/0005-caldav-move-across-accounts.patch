@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 16:11:35 +0100
-Subject: [PATCH 5/9] feat(caldav): move a synced event to a calendar of
+Subject: [PATCH 3/8] feat(caldav): move a synced event to a calendar of
  another account (CALDAV_MOVE_ACROSS_ACCOUNTS, default on)
 
 The route accepted a new calendar for a synced event only inside its own
@@ -13,19 +13,19 @@ The copy is the source object with Yuvomi's fields patched in, so UID,
 attendees, alarms and categories survive.
 ---
  server/routes/calendar/helpers.js       |   6 +-
- server/services/caldav-cross-account.js | 295 +++++++++++++++++
+ server/services/caldav-cross-account.js | 300 +++++++++++++++++
  server/services/caldav-outbound.js      |  19 +-
  server/services/caldav-sync/run.js      |  17 +
- test/test-fork-caldav-cross-account.js  | 414 ++++++++++++++++++++++++
- 5 files changed, 748 insertions(+), 3 deletions(-)
+ test/test-fork-caldav-cross-account.js  | 417 ++++++++++++++++++++++++
+ 5 files changed, 756 insertions(+), 3 deletions(-)
  create mode 100644 server/services/caldav-cross-account.js
  create mode 100644 test/test-fork-caldav-cross-account.js
 
 diff --git a/server/routes/calendar/helpers.js b/server/routes/calendar/helpers.js
-index 35f88082..3f621468 100644
+index 534e8082..4458ce99 100644
 --- a/server/routes/calendar/helpers.js
 +++ b/server/routes/calendar/helpers.js
-@@ -22,6 +22,7 @@ import {
+@@ -23,6 +23,7 @@ import {
    parseOverrideFields, recurrenceIdFor, seriesIdFor,
  } from '../../services/calendar-occurrence-overrides.js';
  import { personAvatarUrlSql } from '../../services/person-avatar.js';
@@ -33,7 +33,7 @@ index 35f88082..3f621468 100644
  import { seriesReadingZone } from '../../services/calendar-events.js';
  import { ownEventReminderMarks } from '../../services/reminder-flags.js';
  import { icloudRemovalState } from '../../services/icloud-removal.js';
-@@ -181,7 +182,10 @@ export function caldavTargetOffered(database, target, event = null) {
+@@ -186,7 +187,10 @@ export function caldavTargetOffered(database, target, event = null) {
        && event.target_caldav_calendar_url === target.calendarUrl) {
      return ok;
    }
@@ -47,10 +47,10 @@ index 35f88082..3f621468 100644
    const offered = database.prepare(`
 diff --git a/server/services/caldav-cross-account.js b/server/services/caldav-cross-account.js
 new file mode 100644
-index 00000000..a3cb950d
+index 00000000..8b9e6af5
 --- /dev/null
 +++ b/server/services/caldav-cross-account.js
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,300 @@
 +// --------------------------------------------------------
 +// Fork: move a synced CalDAV event to a calendar of ANOTHER CalDAV account.
 +//
@@ -209,10 +209,15 @@ index 00000000..a3cb950d
 +    selected?.calendar_name || known?.name || calendarDisplayName(destCal.displayName, calendarUrl),
 +    selected ? selected.calendar_color : (known?.color ?? null),
 +  );
-+  conn.prepare(`
++  // A series and its changed occurrences share the object, so all their rows
++  // move along, as in upstream's applyMove (#4059).
++  const event = conn.prepare('SELECT * FROM calendar_events WHERE id = ?').get(eventId);
++  if (!event) return;
++  const move = conn.prepare(`
 +    UPDATE calendar_events SET calendar_ref_id = ?, external_object_url = ?, caldav_account_id = ?
 +    WHERE id = ?
-+  `).run(calRefId, objectUrl, toAccountId, eventId);
++  `);
++  for (const row of [event, ...outbound.rowsOfSameObject(conn, event)]) move.run(calRefId, objectUrl, toAccountId, row.id);
 +}
 +
 +/**
@@ -347,7 +352,7 @@ index 00000000..a3cb950d
 +  return 'moved';
 +}
 diff --git a/server/services/caldav-outbound.js b/server/services/caldav-outbound.js
-index 06342fcf..67410785 100644
+index fd3f8b3c..3f086c59 100644
 --- a/server/services/caldav-outbound.js
 +++ b/server/services/caldav-outbound.js
 @@ -31,6 +31,7 @@ import { icsSnapshot } from './outbound-echo.js';
@@ -358,7 +363,7 @@ index 06342fcf..67410785 100644
  
  /** @typedef {ReturnType<typeof import('../db.js').get>} Connection */
  
-@@ -318,6 +319,7 @@ export async function fetchObjectsByUrl(client, wanted) {
+@@ -320,6 +321,7 @@ export async function fetchObjectsByUrl(client, wanted) {
   */
  export async function flushAccount(conn, client, source, {
    deletions, updates, needsCalendars, accountId = null, isSelected = null, stop = outbound.createRefusalStop(), skip = undefined,
@@ -366,7 +371,7 @@ index 06342fcf..67410785 100644
  }) {
    const wanted = updates
      .filter((e) => e.external_object_url)
-@@ -353,7 +355,7 @@ export async function flushAccount(conn, client, source, {
+@@ -355,7 +357,7 @@ export async function flushAccount(conn, client, source, {
    // weiter an die Uploads desselben Versuchs (#2565): eine kontoweite Absage
    // hier hält auch sie zurück.
    const deleted = deletions.length ? await processPendingDeletions(conn, client, source, objectIndex, null, { accountId, isSelected, stop, skip }) : 0;
@@ -375,7 +380,7 @@ index 06342fcf..67410785 100644
    return { deleted, updated };
  }
  
-@@ -574,6 +576,8 @@ export async function processPendingDeletions(conn, client, source, objectIndex,
+@@ -576,6 +578,8 @@ export async function processPendingDeletions(conn, client, source, objectIndex,
   */
  export async function processPendingUpdates(conn, client, source, objectIndex, calendarsByUrl = null, {
    accountId = null, fullRun = false, stop = outbound.createRefusalStop(),
@@ -384,7 +389,7 @@ index 06342fcf..67410785 100644
  } = {}) {
    const events = outbound.pendingUpdates(conn, source, { accountId });
    if (events.length === 0) return 0;
-@@ -644,9 +648,20 @@ export async function processPendingUpdates(conn, client, source, objectIndex, c
+@@ -646,9 +650,20 @@ export async function processPendingUpdates(conn, client, source, objectIndex, c
      // ── Wechsel des Zielkalenders: anlegen im Ziel, löschen in der Quelle ──────
      // Aus `fresh`, nicht aus der Liste: während der Termine davor kann der Nutzer
      // ein anderes Ziel gewählt oder den Umzug zurückgenommen haben (#2944).
@@ -407,7 +412,7 @@ index 06342fcf..67410785 100644
        // Kalenderliste unbekannt (Auflistung gescheitert): der Umzug bleibt
        // vorgemerkt, der Sync-Lauf entscheidet mit einer echten Liste.
 diff --git a/server/services/caldav-sync/run.js b/server/services/caldav-sync/run.js
-index f8aa246a..088265ea 100644
+index 70dcdc22..b1c58288 100644
 --- a/server/services/caldav-sync/run.js
 +++ b/server/services/caldav-sync/run.js
 @@ -31,6 +31,7 @@ import {
@@ -415,10 +420,10 @@ index f8aa246a..088265ea 100644
  } from './uploads.js';
  import { getAllAccounts } from './accounts.js';
 +import { accountOpener } from '../caldav-cross-account.js';
+ import { NOTHING_LISTED, fetchFailureOf, outcomeFields, recordOutcome, settleOutcome, syncFailureOf } from '../caldav-outcome.js';
  
  /** @typedef {ReturnType<typeof import('../../db.js').get>} Connection */
- 
-@@ -50,6 +51,20 @@ function accountUrls(conn, account) {
+@@ -51,6 +52,20 @@ function accountUrls(conn, account) {
    ];
  }
  
@@ -439,7 +444,7 @@ index f8aa246a..088265ea 100644
  // --------------------------------------------------------
  // Sync
  // --------------------------------------------------------
-@@ -616,6 +631,7 @@ async function syncAccount(account, makeClient, inbound) {
+@@ -646,6 +661,7 @@ async function syncAccount(account, makeClient, inbound) {
      reportWaitingDeletions(conn, account);
      const pushed = await processPendingUpdates(conn, client, 'caldav', acc.objectIndex, calendarsByUrl, {
        accountId: account.id, fullRun: true, stop,
@@ -447,7 +452,7 @@ index f8aa246a..088265ea 100644
      });
      if (pushed) log.info(`${pushed} local change(s) pushed to the server.`);
    } catch (err) {
-@@ -992,6 +1008,7 @@ async function runFlushOutbound(conn, { createClient } = {}) {
+@@ -1022,6 +1038,7 @@ async function runFlushOutbound(conn, { createClient } = {}) {
        if (deletions.length || updates.length) {
          const res = await flushAccount(conn, client, 'caldav', {
            deletions, updates, needsCalendars, accountId: account.id, isSelected, stop,
@@ -457,10 +462,10 @@ index f8aa246a..088265ea 100644
          total.updated += res.updated;
 diff --git a/test/test-fork-caldav-cross-account.js b/test/test-fork-caldav-cross-account.js
 new file mode 100644
-index 00000000..cdfead0f
+index 00000000..41ed62bd
 --- /dev/null
 +++ b/test/test-fork-caldav-cross-account.js
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,417 @@
 +/**
 + * Fork test: a synced CalDAV event moves to a calendar of ANOTHER CalDAV
 + * account (server/services/caldav-cross-account.js).
@@ -740,7 +745,10 @@ index 00000000..cdfead0f
 +      await caldavSync.sync();
 +      assert.equal(tombstones().length, 1, 'the removal from the source is not queued');
 +      a.dav.allowAll();
++    } else {
++      await caldavSync.flushOutbound();
 +    }
++    assert.deepEqual(seriesRows(), uids.map((/** @type {string} */ uid) => ({ uid, account: b.accountId })), 'both rows change over with the move itself');
 +
 +    await caldavSync.sync();
 +    await caldavSync.sync();

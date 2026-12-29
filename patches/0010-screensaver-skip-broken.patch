@@ -1,24 +1,24 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 00:17:57 +0100
-Subject: [PATCH] feat(screensaver): skip a photo that cannot be loaded
+Subject: [PATCH 8/8] feat(screensaver): skip a photo that cannot be loaded
  (SCREENSAVER_SKIP_BROKEN, default on)
 
 One broken photo closed the screensaver. Now the next photo follows at once; three failures in a row still close it.
 ---
- public/components/photo-screensaver.ts       |  11 ++
+ public/components/photo-screensaver.ts       |  12 ++
  server/routes/screensaver.js                 |   3 +
- test/test-fork-screensaver-skip-broken-ui.js | 195 +++++++++++++++++++
+ test/test-fork-screensaver-skip-broken-ui.js | 197 +++++++++++++++++++
  test/test-fork-screensaver-skip-broken.js    |  59 ++++++
- 4 files changed, 268 insertions(+)
+ 4 files changed, 271 insertions(+)
  create mode 100644 test/test-fork-screensaver-skip-broken-ui.js
  create mode 100644 test/test-fork-screensaver-skip-broken.js
 
 diff --git a/public/components/photo-screensaver.ts b/public/components/photo-screensaver.ts
-index 79198e58..47dc7ae0 100644
+index 63107f64..9c285f14 100644
 --- a/public/components/photo-screensaver.ts
 +++ b/public/components/photo-screensaver.ts
-@@ -34,6 +34,8 @@ function slideMs(data: { slideSeconds?: unknown } | undefined): number {
+@@ -40,6 +40,8 @@ const SLIDES_PER_BATCH = 30;
  // fade late still fades over a photo, not over black; below the 5 s minimum
  // slide. If the next photo comes first anyway, the guard in show() keeps it.
  const FADE_MS = 3_000;
@@ -26,8 +26,8 @@ index 79198e58..47dc7ae0 100644
 +const MAX_FAILED = 3;
  
  type Timer = ReturnType<typeof setTimeout> | undefined;
- type Photo = { id: string; takenAt?: string | null; city?: string | null; country?: string | null };
-@@ -170,8 +172,16 @@ async function start(): Promise<boolean> {
+ type Photo = { id: string; takenAt?: string | null; takenOn?: string | null; city?: string | null; country?: string | null };
+@@ -195,8 +197,17 @@ async function start(byHand = false): Promise<boolean> {
      // screensaver was showing (#1766) - or one Immich no longer has: take the
      // overlay down instead of leaving a black screen with only the text
      // moving over it, and knock again after the next idle period.
@@ -38,13 +38,14 @@ index 79198e58..47dc7ae0 100644
        if (currentRun !== run) return;
 +      failed += 1;
 +      if (payload.data.skipBroken === true && failed < MAX_FAILED) {
++        askOnceShown();
 +        show();
 +        return;
 +      }
        stop();
-       rearm();
+       scheduleIdle();
      };
-@@ -303,6 +313,7 @@ async function start(): Promise<boolean> {
+@@ -336,6 +347,7 @@ async function start(byHand = false): Promise<boolean> {
        };
        next.onload = () => {
          if (currentRun !== run || !overlay) return;
@@ -53,30 +54,29 @@ index 79198e58..47dc7ae0 100644
          current.classList.remove('photo-screensaver__front');
          front = next;
 diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
-index 20177ff2..e6ea5b57 100644
+index 46c5d730..6c2bc5c0 100644
 --- a/server/routes/screensaver.js
 +++ b/server/routes/screensaver.js
-@@ -78,11 +78,14 @@ function flagOn(name) {
+@@ -75,10 +75,13 @@ function flagOn(name) {
+ }
+ 
  // SCREENSAVER_CROSSFADE: fade the next photo in over the current one.
- // SCREENSAVER_INFINITE: load a new random set once the current one has been
- // shown; off = cycle the first set until the screensaver closes (upstream).
 +// SCREENSAVER_SKIP_BROKEN: go on with the next photo when one cannot be
 +// loaded; off = close the screensaver (upstream).
  function displaySettings() {
    return {
      slideSeconds: slideSeconds(),
      crossfade: flagOn('SCREENSAVER_CROSSFADE'),
-     infinite: flagOn('SCREENSAVER_INFINITE'),
 +    skipBroken: flagOn('SCREENSAVER_SKIP_BROKEN'),
    };
  }
  
 diff --git a/test/test-fork-screensaver-skip-broken-ui.js b/test/test-fork-screensaver-skip-broken-ui.js
 new file mode 100644
-index 00000000..6d20222f
+index 00000000..444c37ec
 --- /dev/null
 +++ b/test/test-fork-screensaver-skip-broken-ui.js
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,197 @@
 +/**
 + * Test: the screensaver skips a photo that cannot be loaded (fork, browser part)
 + * Purpose: With `skipBroken: true` in the opening answer, a photo that fails
@@ -215,13 +215,15 @@ index 00000000..6d20222f
 +});
 +
 +test('a broken last photo of the set asks for the next set', async () => {
-+  await openWith(answer(['a1', 'broken']));
++  await openWith(answer(['a1', 'broken'], { noRepeats: true }));
 +  images.at(-1).onload();
 +  await nextSlide();
++  assert.equal(requests.length, 1);
 +  await fail();
 +  assert.equal(requests.length, 2);
 +  requests[1].resolve(answer(['b1']));
 +  await flush();
++  await nextSlide();
 +  assert.equal(lastId(), 'b1');
 +  gesture();
 +});

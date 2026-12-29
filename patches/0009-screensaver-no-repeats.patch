@@ -1,17 +1,55 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 20:39:50 +0100
-Subject: [PATCH 9/9] feat(screensaver): no repeats until the library has been
+Subject: [PATCH 7/8] feat(screensaver): no repeats until the library has been
  shown (SCREENSAVER_NO_REPEATS, default on)
 
 ---
- server/routes/screensaver-shown.js       |  85 ++++++
- server/routes/screensaver.js             |  24 +-
- test/test-fork-screensaver-no-repeats.js | 347 +++++++++++++++++++++++
- 3 files changed, 452 insertions(+), 4 deletions(-)
+ public/components/photo-screensaver.ts      |  10 +-
+ server/routes/screensaver-shown.js          |  85 +++++
+ server/routes/screensaver.js                |  25 +-
+ test/test-fork-screensaver-no-repeats-ui.js | 154 +++++++++
+ test/test-fork-screensaver-no-repeats.js    | 354 ++++++++++++++++++++
+ 5 files changed, 622 insertions(+), 6 deletions(-)
  create mode 100644 server/routes/screensaver-shown.js
+ create mode 100644 test/test-fork-screensaver-no-repeats-ui.js
  create mode 100644 test/test-fork-screensaver-no-repeats.js
 
+diff --git a/public/components/photo-screensaver.ts b/public/components/photo-screensaver.ts
+index d11b45d3..63107f64 100644
+--- a/public/components/photo-screensaver.ts
++++ b/public/components/photo-screensaver.ts
+@@ -277,6 +277,13 @@ async function start(byHand = false): Promise<boolean> {
+       shown = 0;
+       loading = false;
+     };
++    // Fork: with noRepeats the server leaves out what it has delivered, so the
++    // next batch is asked for once the last photo is there, not before, and
++    // after a single round: a small batch means the pass is nearly through.
++    const noRepeats = payload.data.noRepeats === true;
++    const askOnceShown = () => {
++      if (noRepeats && !loading && shown >= photos.length) void loadNextBatch();
++    };
+     const close = () => {
+       stop();
+       scheduleIdle();
+@@ -314,7 +321,7 @@ async function start(byHand = false): Promise<boolean> {
+       markNight();
+       const photo = photos[index++ % photos.length];
+       shown += 1;
+-      if (!loading && shown >= Math.ceil(SLIDES_PER_BATCH / photos.length) * photos.length) void loadNextBatch();
++      if (!noRepeats && !loading && shown >= Math.ceil(SLIDES_PER_BATCH / photos.length) * photos.length) void loadNextBatch();
+       const current = front;
+       const next = current === image ? backImage : image;
+       const corner = index;
+@@ -332,6 +339,7 @@ async function start(byHand = false): Promise<boolean> {
+         next.classList.add('photo-screensaver__front', 'photo-screensaver__visible');
+         current.classList.remove('photo-screensaver__front');
+         front = next;
++        askOnceShown();
+         // Fork: with the hide button, text and button move once the photo is
+         // there, so they belong to it and never share a corner.
+         if (hideControl) {
 diff --git a/server/routes/screensaver-shown.js b/server/routes/screensaver-shown.js
 new file mode 100644
 index 00000000..7ea1af48
@@ -104,10 +142,10 @@ index 00000000..7ea1af48
 +  };
 +}
 diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
-index ef5573f6..20177ff2 100644
+index 317c9589..46c5d730 100644
 --- a/server/routes/screensaver.js
 +++ b/server/routes/screensaver.js
-@@ -9,12 +9,18 @@ import { validateRequest } from '../api/validate-request.ts';
+@@ -9,12 +9,17 @@ import { validateRequest } from '../api/validate-request.ts';
  import { safeRequest } from '../utils/http.js';
  import { homeTargetLookup } from '../utils/ssrf.js';
  import { registerHideRoutes } from './screensaver-hide.js';
@@ -122,20 +160,19 @@ index ef5573f6..20177ff2 100644
 +// photos, so that enough are left once the shown ones are dropped.
 +const shownPhotos = createShownPhotos({ file: shownFile(process.env.DB_PATH), uuid: UUID_RE, log });
 +const SEARCH_SIZE = 1000;
-+const BATCH_SIZE = 30;
  
  function config() {
    const cfgGet = (key) => db.get().prepare('SELECT value FROM sync_config WHERE key = ?').get(key)?.value || '';
-@@ -244,15 +250,18 @@ router.get('/photos', validateRequest(), async (_req, res) => {
-   if (cfg.excludeInvalid) return res.status(502).json({ error: 'Immich is unavailable.', code: 502 });
+@@ -426,15 +431,18 @@ router.get('/photos', validateRequest(), async (_req, res) => {
  
    try {
+     if (cfg.albumId && !cfg.excludeAlbumId) return res.json({ data: { enabled: true, photos: await albumPhotos(cfg), ...displaySettings() } });
 +    const noRepeats = flagOn('SCREENSAVER_NO_REPEATS');
      const response = await immichFetch(immichUrl(cfg.baseUrl, '/search/random'), {
        method: 'POST',
        headers: { 'content-type': 'application/json', 'x-api-key': cfg.apiKey },
--      body: JSON.stringify(searchBody(cfg, 30)),
-+      body: JSON.stringify(searchBody(cfg, noRepeats ? SEARCH_SIZE : BATCH_SIZE)),
+-      body: JSON.stringify(searchBody(cfg, PHOTOS_PER_START)),
++      body: JSON.stringify(searchBody(cfg, noRepeats ? SEARCH_SIZE : PHOTOS_PER_START)),
      });
      if (!response.ok) throw new Error(`Immich returned ${response.status}`);
      const assets = response.json();
@@ -144,11 +181,20 @@ index ef5573f6..20177ff2 100644
 +    const found = (Array.isArray(assets) ? assets : [])
 +      .filter((asset) => UUID_RE.test(asset?.id));
 +    // Fork: only photos not yet shown.
-+    const photos = (noRepeats ? shownPhotos.unseen(found).slice(0, BATCH_SIZE) : found)
++    const photos = (noRepeats ? shownPhotos.unseen(found).slice(0, PHOTOS_PER_START) : found)
        .map((asset) => ({
          id: asset.id,
          takenAt: asset.localDateTime || asset.fileCreatedAt || null,
-@@ -283,14 +292,21 @@ router.get('/photos/:id', validateRequest(), async (req, res) => {
+@@ -444,7 +452,7 @@ router.get('/photos', validateRequest(), async (_req, res) => {
+       }));
+     // Fork: `exclusion` makes the screensaver close when a next batch brings nothing.
+     const exclusion = cfg.excludeAlbumId ? { exclusion: true } : {};
+-    res.json({ data: { enabled: true, photos, ...displaySettings(), ...exclusion, ...(hideButton ? { hideButton } : {}) } });
++    res.json({ data: { enabled: true, photos, ...displaySettings(), ...exclusion, ...(noRepeats ? { noRepeats } : {}), ...(hideButton ? { hideButton } : {}) } });
+   } catch (error) {
+     log.warn('Could not load Immich screensaver photos:', error.message);
+     res.status(502).json({ error: 'Immich is unavailable.', code: 502 });
+@@ -466,14 +474,21 @@ router.get('/photos/:id', validateRequest(), async (req, res) => {
      const response = await immichFetch(immichUrl(cfg.baseUrl, `/assets/${req.params.id}/thumbnail?size=preview`), {
        headers: { 'x-api-key': cfg.apiKey },
      });
@@ -171,12 +217,172 @@ index ef5573f6..20177ff2 100644
    } catch (error) {
      log.warn('Could not proxy Immich thumbnail:', error.message);
      res.status(502).end();
+diff --git a/test/test-fork-screensaver-no-repeats-ui.js b/test/test-fork-screensaver-no-repeats-ui.js
+new file mode 100644
+index 00000000..974f2752
+--- /dev/null
++++ b/test/test-fork-screensaver-no-repeats-ui.js
+@@ -0,0 +1,154 @@
++/**
++ * Test: screensaver without repeats (fork, browser part)
++ * Purpose: With `noRepeats: true` the server leaves out the photos it has
++ *          delivered. The next batch is therefore asked for once the last
++ *          photo has loaded, not when it is requested (it would be offered
++ *          again), and a small batch is shown once instead of going round for
++ *          ten minutes. Without the field the timing is upstream's.
++ * Run: node --loader ./test/test-browser-loader.mjs --test test/test-fork-screensaver-no-repeats-ui.js
++ */
++
++import test, { mock } from 'node:test';
++import assert from 'node:assert/strict';
++
++const SLIDE_MS = 20_000;
++const IDLE_MS = 300_000;
++/** @type {Record<string, Function[]>} */
++const listeners = {};
++/** @type {any[]} */
++const requests = [];
++// Every photo asked for, with the image it went into.
++/** @type {any[]} */
++const images = [];
++
++/**
++ * @param {string} tag
++ * @returns {any}
++ */
++function makeElement(tag) {
++  const classes = new Set();
++  let src = '';
++  return {
++    tag,
++    className: '',
++    dataset: {},
++    children: [],
++    classList: {
++      add: (/** @type {string[]} */ ...names) => names.forEach((name) => classes.add(name)),
++      remove: (/** @type {string[]} */ ...names) => names.forEach((name) => classes.delete(name)),
++      contains: (/** @type {string} */ name) => classes.has(name),
++    },
++    get src() { return src; },
++    set src(value) { src = value; images.push(this); },
++    setAttribute() {},
++    append(/** @type {any[]} */ ...nodes) { this.children.push(...nodes); },
++    remove() {},
++  };
++}
++
++const body = {
++  children: /** @type {any[]} */ ([]),
++  append(/** @type {any} */ node) {
++    this.children.push(node);
++    node.remove = () => { this.children = this.children.filter((child) => child !== node); };
++  },
++};
++
++const flush = () => new Promise((resolve) => setImmediate(resolve));
++const overlay = () => body.children.find((node) => node.className === 'photo-screensaver');
++const lastId = () => images.at(-1).src.split('/').pop();
++const answer = (/** @type {string[]} */ ids, extra = {}) => ({
++  data: { enabled: true, photos: ids.map((id) => ({ id })), noRepeats: true, ...extra },
++});
++const gesture = () => {
++  for (const handler of listeners.pointerdown) handler({ preventDefault() {}, stopImmediatePropagation() {} });
++};
++
++mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
++mock.method(Math, 'random', () => 0);
++globalThis.window = /** @type {any} */ ({
++  addEventListener: (/** @type {string} */ name, /** @type {Function} */ handler) => { (listeners[name] ||= []).push(handler); },
++  yuvomi: { showToast() {} },
++});
++globalThis.document = /** @type {any} */ ({
++  documentElement: { dataset: {}, hasAttribute: () => false, getAttribute: () => null, setAttribute() {} },
++  body,
++  hidden: false,
++  createElement: makeElement,
++  addEventListener() {},
++  querySelectorAll: () => [],
++});
++globalThis.localStorage = /** @type {any} */ ({ getItem: () => null, setItem() {}, removeItem() {} });
++globalThis.MutationObserver = /** @type {any} */ (class { observe() {} });
++/** @type {any} */ (globalThis).__apiStub = {
++  get: (/** @type {string} */ path) => new Promise((resolve, reject) => { requests.push({ path, resolve, reject }); }),
++};
++
++const component = await import('../public/components/photo-screensaver.ts');
++component.armScreensaver();
++
++async function openWith(/** @type {any} */ payload) {
++  gesture();
++  requests.length = 0;
++  images.length = 0;
++  mock.timers.tick(IDLE_MS);
++  assert.equal(requests.length, 1, 'the idle start asks for photos');
++  requests[0].resolve(payload);
++  await flush();
++  assert.ok(overlay(), 'the screensaver is showing');
++}
++
++async function nextSlide() {
++  mock.timers.tick(SLIDE_MS);
++  await flush();
++}
++
++const load = () => images.at(-1).onload();
++
++test('the next batch is asked for once the last photo has loaded, and only once', async () => {
++  await openWith(answer(['a1', 'a2']));
++  load();
++  await nextSlide();
++  assert.equal(lastId(), 'a2');
++  assert.equal(requests.length, 1, 'a2 is not delivered yet');
++  load();
++  assert.equal(requests.length, 2);
++  requests[1].resolve(answer(['b1', 'b2']));
++  await flush();
++  assert.equal(lastId(), 'a2', 'the last photo keeps its time');
++  const seen = [];
++  for (let i = 0; i < 2; i += 1) {
++    await nextSlide();
++    seen.push(lastId());
++    load();
++  }
++  assert.deepEqual(seen.sort(), ['b1', 'b2']);
++  assert.equal(requests.length, 3);
++  gesture();
++});
++
++test('an open request is not repeated, and the photos go on meanwhile', async () => {
++  await openWith(answer(['a1', 'a2']));
++  load();
++  for (let i = 0; i < 5; i += 1) {
++    const before = lastId();
++    await nextSlide();
++    assert.notEqual(lastId(), before);
++    load();
++  }
++  assert.equal(requests.length, 2);
++  gesture();
++});
++
++test('without the field a small batch goes round for ten minutes, as upstream', async () => {
++  await openWith(answer(['a1', 'a2'], { noRepeats: undefined }));
++  load();
++  for (let i = 2; i < 30; i += 1) {
++    await nextSlide();
++    load();
++  }
++  assert.equal(requests.length, 1);
++  await nextSlide();
++  assert.equal(requests.length, 2, 'asked for with the 30th photo');
++  gesture();
++});
 diff --git a/test/test-fork-screensaver-no-repeats.js b/test/test-fork-screensaver-no-repeats.js
 new file mode 100644
-index 00000000..b42ecbcd
+index 00000000..9e51e2c2
 --- /dev/null
 +++ b/test/test-fork-screensaver-no-repeats.js
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,354 @@
 +/**
 + * Test: screensaver without repeats (fork)
 + * Purpose: a delivered photo is remembered in memory and in a file next to the
@@ -313,6 +519,13 @@ index 00000000..b42ecbcd
 +  searchBodies = [];
 +  assert.deepEqual(await photos(), offered.slice(0, 30));
 +  assert.deepEqual(searchBodies, [{ size: 1000, type: 'IMAGE' }]);
++});
++
++test('the answer tells the browser, and only while it holds', async () => {
++  offered = newIds(1);
++  const data = async () => (await (await fetch(`${baseUrl}/api/v1/screensaver/photos`)).json()).data;
++  assert.equal((await data()).noRepeats, true);
++  assert.equal('noRepeats' in await withEnv('SCREENSAVER_NO_REPEATS', 'false', data), false);
 +});
 +
 +test('with an exclusion album the same filter asks for 1000', async () => {

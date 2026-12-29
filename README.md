@@ -13,18 +13,16 @@ scheme (e.g. What's Up Docker with `^2\.\d+\.\d+$`) keep working. Only
 
 ## Patches
 
-0001–0004 and 0007–0010 change only the Immich photo screensaver; 0005 changes
+0002, 0003 and 0007–0010 change only the Immich photo screensaver; 0005 changes
 the CalDAV calendar sync; 0006 adds a per-list item memory to the shopping list.
+0001 (load the next random set) is part of yuvomi since 2.104.0
+([#3943](https://github.com/ulsklyc/yuvomi/pull/3943)), and 0004, its switch
+`SCREENSAVER_INFINITE`, went with it.
 
-- `0001-screensaver-next-random-set.patch`: once the screensaver has shown
-  every photo of its random set, it loads a new random set instead of
-  cycling the same one. 0009 keeps shown photos out of the next sets. See
-  [discussion #2984](https://github.com/ulsklyc/yuvomi/discussions/2984).
 - `0002-screensaver-slide-seconds.patch`: how long a photo stays on screen.
 - `0003-screensaver-crossfade.patch`: the next photo fades in over the
   current one instead of fading out to black first. Either way the current
   photo stays until the next one has loaded.
-- `0004-screensaver-infinite-switch.patch`: makes 0001 switchable.
 - `0005-caldav-move-across-accounts.patch`: a synced event can move to a
   calendar of **another** CalDAV account (upstream: only within its own
   account, the save is refused otherwise). The next sync pass creates the
@@ -72,8 +70,8 @@ the CalDAV calendar sync; 0006 adds a per-list item memory to the shopping list.
   `filter` of the random search); the API key needs no further permission. If
   the exclusion cannot be applied (album deleted, invalid ID, Immich refuses),
   there is no screensaver instead of an unfiltered one, and a running one
-  closes at its next set. Only the photos in the album are left out, not
-  similar shots of a burst or duplicates. Together with "only this album"
+  closes when its current set is through. Only the photos in the album are left
+  out, not similar shots of a burst or duplicates. Together with "only this album"
   (`IMMICH_SCREENSAVER_ALBUM_ID`) a shared album also shows photos other
   people added to it.
 - `0008-screensaver-hide-button.patch`: a button on the screensaver puts the
@@ -82,8 +80,7 @@ the CalDAV calendar sync; 0006 adds a per-list item memory to the shopping list.
   Immich API key. Anyone at the screen can hide photos, paired wall displays
   included (only while the screensaver is switched on for them); later, take
   the photo out of the album in Immich. Other devices leave it out from their
-  next set on; with `SCREENSAVER_INFINITE=false` only after the screensaver
-  was closed. While the button is active, upstream suites that compare the
+  next set on. While the button is active, upstream suites that compare the
   routes with the OpenAPI document or pin the photo answer differ by design.
 - `0009-screensaver-no-repeats.patch`: a photo does not come again until the
   library has been shown. The server asks Immich for 1000 random photos per
@@ -96,8 +93,10 @@ the CalDAV calendar sync; 0006 adds a per-list item memory to the shopping list.
   again. If the file cannot be used, the list lives in memory only. Choosing
   another album can start a new pass. Two devices running at the same time can
   each show the same photo, and right after a new pass starts a recently shown
-  photo can come again. Near the end of a pass sets get smaller;
-  with `SCREENSAVER_INFINITE=false` such a small set is then cycled. Builds on
+  photo can come again. Near the end of a pass sets get smaller; each
+  is shown once, where upstream repeats a small set for ten minutes. With only
+  "this album" set (`IMMICH_SCREENSAVER_ALBUM_ID`) and no exclusion album,
+  upstream's way of reading an album is used and photos can repeat. Builds on
   0007.
 - `0010-screensaver-skip-broken.patch`: a photo that cannot be loaded (e.g. a
   damaged file Immich has no preview for) is skipped and the next one follows
@@ -112,7 +111,6 @@ them, invalid values fall back to the default and are logged once):
 |---|---|---|
 | `SCREENSAVER_SLIDE_SECONDS` | `30` | whole seconds, 5 to 3600 (upstream: fixed 20) |
 | `SCREENSAVER_CROSSFADE` | `true` | `false`/`0`/`no`/`off` switches at once instead |
-| `SCREENSAVER_INFINITE` | `true` | `false`/`0`/`no`/`off` cycles the first random set until the screensaver closes (upstream behaviour) |
 | `CALDAV_MOVE_ACROSS_ACCOUNTS` | `true` | `false`/`0`/`no`/`off` allows calendar changes only within an event's own account (upstream behaviour) |
 | `SHOPPING_ITEM_MEMORY` | `true` | `false`/`0`/`no`/`off` turns the item memory off: suggestions, categories and routes as upstream's (an existing table stays, unused) |
 | `IMMICH_SCREENSAVER_EXCLUDE_ALBUM_ID` | empty | ID of the Immich album whose photos the screensaver leaves out; empty = upstream behaviour. An invalid ID gives no screensaver |
@@ -123,8 +121,8 @@ them, invalid values fall back to the default and are logged once):
 Devices that ask for reduced motion get no fade in either case.
 
 Patches are applied in file-name order with `git apply`. They fit the upstream
-version of the last build in `built-versions.txt`; since 2.102.0 (the
-screensaver page became TypeScript) they no longer apply to older versions. To change one,
+version of the last build in `built-versions.txt`; since 2.104.0
+they no longer apply to older versions. To change one,
 work on a branch based on the upstream tag and regenerate them all with
 `git format-patch <tag>`.
 

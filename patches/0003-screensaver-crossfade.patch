@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 20:47:57 +0100
-Subject: [PATCH 3/9] feat(screensaver): crossfade between photos,
+Subject: [PATCH 2/8] feat(screensaver): crossfade between photos,
  SCREENSAVER_CROSSFADE (default on)
 
 Two stacked images: the next photo loads behind the current one and
@@ -11,20 +11,20 @@ both modes the current photo stays up until the next one has loaded.
 ---
  public/components/photo-screensaver.ts | 33 +++++++--
  public/styles/screensaver.css          | 21 ++++++
- server/routes/screensaver.js           | 11 ++-
+ server/routes/screensaver.js           | 17 ++++-
  test/test-screensaver-display-route.js | 22 +++++-
  test/test-screensaver-display.js       | 92 ++++++++++++++++++++++++++
- test/test-screensaver-refill.js        |  8 ++-
- 6 files changed, 179 insertions(+), 8 deletions(-)
+ test/test-screensaver-next-batch.js    |  7 +-
+ 6 files changed, 184 insertions(+), 8 deletions(-)
 
 diff --git a/public/components/photo-screensaver.ts b/public/components/photo-screensaver.ts
-index 36026c9b..3c7e3b9a 100644
+index e0b9c8e6..9493d769 100644
 --- a/public/components/photo-screensaver.ts
 +++ b/public/components/photo-screensaver.ts
-@@ -27,6 +27,11 @@ function slideMs(data: { slideSeconds?: unknown } | undefined): number {
-   const seconds = Number(data?.slideSeconds);
-   return Number.isInteger(seconds) && seconds >= 5 && seconds <= 3600 ? seconds * 1000 : SLIDE_MS;
- }
+@@ -33,6 +33,11 @@ function slideMs(data: { slideSeconds?: unknown } | undefined): number {
+ // A small batch goes round until this many slides (ten minutes) have passed: for an album, one
+ // request here can be many requests to Immich, and one of five photos would ask every 100 seconds.
+ const SLIDES_PER_BATCH = 30;
 +// Fork: how long the photo underneath stays visible after a switch. Well
 +// past the 1.2 s fade in screensaver.css, so a slow device that starts the
 +// fade late still fades over a photo, not over black; below the 5 s minimum
@@ -32,10 +32,10 @@ index 36026c9b..3c7e3b9a 100644
 +const FADE_MS = 3_000;
  
  type Timer = ReturnType<typeof setTimeout> | undefined;
- type Photo = { id: string; takenAt?: string | null; city?: string | null; country?: string | null };
-@@ -149,8 +154,17 @@ async function start(): Promise<boolean> {
+ type Photo = { id: string; takenAt?: string | null; takenOn?: string | null; city?: string | null; country?: string | null };
+@@ -174,8 +179,17 @@ async function start(byHand = false): Promise<boolean> {
        stop();
-       rearm();
+       scheduleIdle();
      };
 +    // CROSSFADE (fork). A second image behind the first: the next photo loads
 +    // there and only comes to the front once it has loaded - fading in over
@@ -52,10 +52,10 @@ index 36026c9b..3c7e3b9a 100644
      let clock: HTMLParagraphElement | null = null;
      if (isScreensaverClockOn()) {
        clock = document.createElement('p');
-@@ -209,9 +223,20 @@ async function start(): Promise<boolean> {
-       markNight();
+@@ -224,9 +238,20 @@ async function start(byHand = false): Promise<boolean> {
        const photo = photos[index++ % photos.length];
        shown += 1;
+       if (!loading && shown >= Math.ceil(SLIDES_PER_BATCH / photos.length) * photos.length) void loadNextBatch();
 -      image.classList.remove('photo-screensaver__visible');
 -      image.onload = () => image.classList.add('photo-screensaver__visible');
 -      image.src = `/api/v1/screensaver/photos/${encodeURIComponent(photo.id)}`;
@@ -77,7 +77,7 @@ index 36026c9b..3c7e3b9a 100644
        // Move the only persistent text so the screensaver itself has no fixed
        // bright pixels that could cause burn-in.
 diff --git a/public/styles/screensaver.css b/public/styles/screensaver.css
-index 1a8f5843..b4662110 100644
+index b22447db..6e6f2508 100644
 --- a/public/styles/screensaver.css
 +++ b/public/styles/screensaver.css
 @@ -27,6 +27,27 @@
@@ -109,25 +109,31 @@ index 1a8f5843..b4662110 100644
    position: absolute;
    margin: 0;
 diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
-index 161a21ce..a8d5e0b3 100644
+index 69b77da0..30ca1443 100644
 --- a/server/routes/screensaver.js
 +++ b/server/routes/screensaver.js
-@@ -50,8 +50,17 @@ function slideSeconds() {
+@@ -50,8 +50,23 @@ function slideSeconds() {
    return SLIDE_SECONDS_DEFAULT;
  }
  
-+// SCREENSAVER_CROSSFADE: on unless set to false/0/no/off.
-+function crossfade() {
-+  const raw = String(process.env.SCREENSAVER_CROSSFADE ?? '').trim().toLowerCase();
++// A switch that is on unless set to false/0/no/off. Anything unclear keeps
++// it on and is logged once.
++/** @param {string} name */
++function flagOn(name) {
++  const raw = String(process.env[name] ?? '').trim().toLowerCase();
 +  if (!raw || ['true', '1', 'yes', 'on'].includes(raw)) return true;
 +  if (['false', '0', 'no', 'off'].includes(raw)) return false;
-+  warnOnce(`SCREENSAVER_CROSSFADE="${raw}" is not true or false; fading.`);
++  warnOnce(`${name}="${raw}" is not true or false; keeping it on.`);
 +  return true;
 +}
 +
++// SCREENSAVER_CROSSFADE: fade the next photo in over the current one.
  function displaySettings() {
 -  return { slideSeconds: slideSeconds() };
-+  return { slideSeconds: slideSeconds(), crossfade: crossfade() };
++  return {
++    slideSeconds: slideSeconds(),
++    crossfade: flagOn('SCREENSAVER_CROSSFADE'),
++  };
  }
  
  function cfgSet(key, value) {
@@ -303,17 +309,17 @@ index 7added71..65b411ad 100644
 +    assert.ok(fork > layer && fork < css.lastIndexOf('} /* @layer legacy */'), 'the fork rules sit inside the layer');
 +  }
 +});
-diff --git a/test/test-screensaver-refill.js b/test/test-screensaver-refill.js
-index c39f5e12..812cc2c1 100644
---- a/test/test-screensaver-refill.js
-+++ b/test/test-screensaver-refill.js
-@@ -18,17 +18,23 @@ const listeners = {};
+diff --git a/test/test-screensaver-next-batch.js b/test/test-screensaver-next-batch.js
+index 8148ebba..ddde0125 100644
+--- a/test/test-screensaver-next-batch.js
++++ b/test/test-screensaver-next-batch.js
+@@ -17,18 +17,23 @@ const IDLE_MS = 300_000;
+ const listeners = {};
  /** @type {any[]} */
  const requests = [];
- 
-+// The photo asked for last, whichever image it went into.
++// Fork: two images take turns; this is the photo asked for last.
 +let lastSrc = '';
-+
+ 
  /**
   * @param {string} tag
   * @returns {any}
@@ -331,12 +337,12 @@ index c39f5e12..812cc2c1 100644
      setAttribute() {},
      append(/** @type {any[]} */ ...nodes) { this.children.push(...nodes); },
      remove() {},
-@@ -45,7 +51,7 @@ const body = {
+@@ -45,7 +50,7 @@ const body = {
  
  const flush = () => new Promise((resolve) => setImmediate(resolve));
  const overlay = () => body.children.find((node) => node.className === 'photo-screensaver');
 -const shownId = () => decodeURIComponent(overlay().children.find((/** @type {any} */ node) => node.tag === 'img').src.split('/').pop());
 +const shownId = () => decodeURIComponent(/** @type {string} */ (lastSrc.split('/').pop()));
- const set = (/** @type {string[]} */ ...ids) => ({ data: { enabled: true, photos: ids.map((id) => ({ id })) } });
- const gesture = () => {
-   for (const handler of listeners.pointerdown) handler({ preventDefault() {}, stopImmediatePropagation() {} });
+ const batch = (/** @type {string[]} */ ...ids) => ({ data: { enabled: true, photos: ids.map((id) => ({ id })) } });
+ const ids = (/** @type {string} */ name) => Array.from({ length: 30 }, (_, i) => `${name}${i}`);
+ const full = (/** @type {string} */ name) => batch(...ids(name));

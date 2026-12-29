@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 18:35:59 +0100
-Subject: [PATCH 6/9] feat(shopping): remember items per list for suggestions
+Subject: [PATCH 4/8] feat(shopping): remember items per list for suggestions
  and categories (SHOPPING_ITEM_MEMORY, default on)
 
 Upstream's quick-add suggestions read the item rows that are still on a
@@ -43,8 +43,8 @@ fork table), openapi-coverage and openapi-reasons (the forget route is
 not in the OpenAPI document).
 ---
  public/pages/shopping/data.ts                 |   4 +
- public/pages/shopping/views/quick-add.ts      |  23 +-
- public/styles/shopping.css                    |  65 +++
+ public/pages/shopping/views/quick-add.ts      |  25 +-
+ public/styles/shopping/quick-add.css          |  65 +++
  public/utils/shopping-item-memory.ts          | 164 +++++++
  server/db.js                                  |   6 +
  server/routes/shopping/catalog.ts             |   4 +
@@ -54,9 +54,9 @@ not in the OpenAPI document).
  server/services/shopping-item-memory.ts       | 335 ++++++++++++++
  test/test-fork-shopping-item-memory-off.js    |  80 ++++
  test/test-fork-shopping-item-memory-routes.js | 284 ++++++++++++
- test/test-fork-shopping-item-memory-ui.js     | 411 ++++++++++++++++++
- test/test-fork-shopping-item-memory.js        | 371 ++++++++++++++++
- 14 files changed, 1892 insertions(+), 5 deletions(-)
+ test/test-fork-shopping-item-memory-ui.js     | 424 ++++++++++++++++++
+ test/test-fork-shopping-item-memory.js        | 371 +++++++++++++++
+ 14 files changed, 1907 insertions(+), 5 deletions(-)
  create mode 100644 public/utils/shopping-item-memory.ts
  create mode 100644 server/routes/shopping/item-memory.ts
  create mode 100644 server/services/shopping-item-memory.ts
@@ -66,7 +66,7 @@ not in the OpenAPI document).
  create mode 100644 test/test-fork-shopping-item-memory.js
 
 diff --git a/public/pages/shopping/data.ts b/public/pages/shopping/data.ts
-index a8868906..9a6dca69 100644
+index 846c24d9..e0a855da 100644
 --- a/public/pages/shopping/data.ts
 +++ b/public/pages/shopping/data.ts
 @@ -6,6 +6,8 @@ import { api } from '/api.js';
@@ -77,8 +77,8 @@ index a8868906..9a6dca69 100644
 +import { noteItemMemory } from '/utils/shopping-item-memory.ts';
  import { shopState, shopHooks, state } from './state.ts';
  import { intents, pendingRemovals, settledAt, _appliedLoad, beginLoad, endLoad, removalHides, clearItems, checkedOf, settleIntents } from './sync.ts';
- import { loadTickedOpen, loadCollapsedCategories } from './storage.ts';
-@@ -268,6 +270,8 @@ export async function loadItems(listId: number | null, { prefetched = null }: {
+ import { loadTickedOpen, loadCollapsedCategories, loadShopFilter, sanitizeShopFilter, loadGroupMode } from './storage.ts';
+@@ -287,6 +289,8 @@ export async function loadItems(listId: number | null, { prefetched = null, stor
      shopState._itemsListId = listId;
      settleIntents(state.items, listId!, { fromCache, startedAt });
      state.activeList = data.list ?? null;
@@ -88,7 +88,7 @@ index a8868906..9a6dca69 100644
      // die Laufnummer, zu der ihre Artikel gehoeren. Auch eine gecachte - sie
      // IST der Stand, den die Seite zeigt, und liegt er unter der Laufnummer,
 diff --git a/public/pages/shopping/views/quick-add.ts b/public/pages/shopping/views/quick-add.ts
-index 80f79279..b6837bd5 100644
+index 9a4fdd93..477da394 100644
 --- a/public/pages/shopping/views/quick-add.ts
 +++ b/public/pages/shopping/views/quick-add.ts
 @@ -9,6 +9,8 @@ import { t } from '/i18n.js';
@@ -100,7 +100,7 @@ index 80f79279..b6837bd5 100644
  import { findPageFab } from '/utils/fab.ts';
  import { showToast, feedbackScope } from '/utils/toast-show.ts';
  import { shopState, shopHooks, state } from '../state.ts';
-@@ -142,8 +144,13 @@ export function wireAutocomplete(container: HTMLElement) {
+@@ -160,8 +162,13 @@ export function wireAutocomplete(container: HTMLElement) {
  
      shopState.autocompleteTimeout = setTimeout(async () => {
        try {
@@ -115,7 +115,7 @@ index 80f79279..b6837bd5 100644
          if (!suggestions.length) { dropdown.hidden = true; return; }
  
          // Angezeigt wird nur der Name - Kategorie/Menge reisen unsichtbar als
-@@ -153,7 +160,8 @@ export function wireAutocomplete(container: HTMLElement) {
+@@ -171,7 +178,8 @@ export function wireAutocomplete(container: HTMLElement) {
          draw(dropdown, html`${suggestions.map((s: { name: string; category?: string | null; quantity?: string | null }, i: number) =>
            html`<div class="autocomplete-item" data-idx="${i}" data-name="${s.name}"
                  data-category="${s.category ?? ''}" data-quantity="${s.quantity ?? ''}"><span>${s.name}</span>${
@@ -125,7 +125,7 @@ index 80f79279..b6837bd5 100644
          )}`);
          dropdown.hidden = false;
          activeIdx = -1;
-@@ -166,6 +174,9 @@ export function wireAutocomplete(container: HTMLElement) {
+@@ -184,6 +192,9 @@ export function wireAutocomplete(container: HTMLElement) {
            });
          });
  
@@ -135,7 +135,7 @@ index 80f79279..b6837bd5 100644
          if (window.lucide) window.lucide.createIcons({ el: dropdown });
        } catch { dropdown.hidden = true; }
      }, 200);
-@@ -188,6 +199,10 @@ export function wireAutocomplete(container: HTMLElement) {
+@@ -206,6 +217,10 @@ export function wireAutocomplete(container: HTMLElement) {
        e.preventDefault();
        applyAutocompleteSuggestion(container, items[activeIdx]);
        dropdown.hidden = true;
@@ -146,22 +146,24 @@ index 80f79279..b6837bd5 100644
      } else if (e.key === 'Escape') {
        dropdown.hidden = true;
      }
-@@ -413,7 +428,9 @@ export function wireQuickAdd(container: HTMLElement) {
+@@ -461,7 +476,11 @@ export function wireQuickAdd(container: HTMLElement) {
          // ein Satz sagt, was aus der Eingabe geworden ist.
          showToast(t('shopping.itemBackToast', { name: revive.name }), 'info', 3000, null, { scope });
        } else {
--        const data = await api.post(`/shopping/${state.activeListId}/items`, { name, quantity, category });
+-        const data = await api.post(`/shopping/${state.activeListId}/items`, { name, quantity, category, ...plannedStoreForNewItem() });
 +        // Fork (patch 0006): with the list's memory, the category only when chosen by hand.
-+        const data = await api.post(`/shopping/${state.activeListId}/items`,
-+          quickAddBody({ name, quantity, category }, { chosen: shopState.quickAddCategoryChosen, listId: state.activeListId }));
++        const data = await api.post(`/shopping/${state.activeListId}/items`, {
++          ...quickAddBody({ name, quantity, category }, { chosen: shopState.quickAddCategoryChosen, listId: state.activeListId }),
++          ...plannedStoreForNewItem(),
++        });
          shopHooks.acknowledgeOwnChange!(data);
          state.items.push(data.data);
          // Einfügen in DOM ohne komplettes Re-Render
-diff --git a/public/styles/shopping.css b/public/styles/shopping.css
-index 0a9cf297..5a5924b1 100644
---- a/public/styles/shopping.css
-+++ b/public/styles/shopping.css
-@@ -582,6 +582,71 @@
+diff --git a/public/styles/shopping/quick-add.css b/public/styles/shopping/quick-add.css
+index 82baff18..f438c1ca 100644
+--- a/public/styles/shopping/quick-add.css
++++ b/public/styles/shopping/quick-add.css
+@@ -262,6 +262,71 @@
    color: var(--color-text-secondary);
  }
  
@@ -404,7 +406,7 @@ index 00000000..6dc78fc8
 +  return chosen ? { name, quantity, category, category_chosen: true } : { name, quantity };
 +}
 diff --git a/server/db.js b/server/db.js
-index e9a17088..8f4a999d 100644
+index dfc3ab39..faabf17c 100644
 --- a/server/db.js
 +++ b/server/db.js
 @@ -26,6 +26,7 @@ import { createLogger } from './logger.js';
@@ -415,7 +417,7 @@ index e9a17088..8f4a999d 100644
  import { MIGRATIONS as MIGRATION_FILES } from './migrations/index.ts';
  import {
    migrate as migrateDatabase, reconcileCriticalSchema as reconcileSchema, unknownMigrationVersions,
-@@ -518,6 +519,11 @@ function init({ plaintextBackup = true } = {}) {
+@@ -519,6 +520,11 @@ function init({ plaintextBackup = true } = {}) {
    // outdated, and the newer version adopts on its own next start.
    if (unknown.length === 0) adoptOrphanPantryBatches(db);
  
@@ -428,10 +430,10 @@ index e9a17088..8f4a999d 100644
    // Header ist der einzige Beleg, der nicht auf einer API-Zusage beruht.
    if (DB_KEY) assertStoredEncrypted();
 diff --git a/server/routes/shopping/catalog.ts b/server/routes/shopping/catalog.ts
-index 3fc953f1..6093d868 100644
+index 5702bd60..d6bab2a1 100644
 --- a/server/routes/shopping/catalog.ts
 +++ b/server/routes/shopping/catalog.ts
-@@ -10,6 +10,7 @@ import {
+@@ -12,6 +12,7 @@ import {
    pathId,
    bodyId,
  } from './core.ts';
@@ -439,7 +441,7 @@ index 3fc953f1..6093d868 100644
  
  export function registerCatalogRoutes(router: any) {
    // --------------------------------------------------------
-@@ -31,6 +32,9 @@ export function registerCatalogRoutes(router: any) {
+@@ -33,6 +34,9 @@ export function registerCatalogRoutes(router: any) {
    // Alphabet liegt.
    // --------------------------------------------------------
    router.get('/suggestions', validateRequest(), (req: any, res: any) => {
@@ -615,10 +617,10 @@ index 00000000..ddab53e8
 +  });
 +}
 diff --git a/server/routes/shopping/items.ts b/server/routes/shopping/items.ts
-index b52409fa..973086ce 100644
+index 5a6037db..25cf5f16 100644
 --- a/server/routes/shopping/items.ts
 +++ b/server/routes/shopping/items.ts
-@@ -34,6 +34,7 @@ import {
+@@ -35,6 +35,7 @@ import {
    ACCEPTS_NEW_ITEMS_SQL,
    ESTIMATED_PRICE_SQL,
  } from './core.ts';
@@ -626,7 +628,7 @@ index b52409fa..973086ce 100644
  
  // --------------------------------------------------------
  // Laufnummern (Migration v196): eine je Liste, bewegt von Triggern bei jeder
-@@ -444,7 +445,8 @@ export function registerListItemRoutes(router: any) {
+@@ -496,7 +497,8 @@ export function registerListItemRoutes(router: any) {
      // Antworten beim Oeffnen - Laufnummern zuerst oder Artikel zuerst -, ob
      // eine Aenderung dazwischen bis zur uebernaechsten verloren geht.
      // Synchron mit dem Lesen der Artikel, also derselbe Stand.
@@ -636,7 +638,7 @@ index b52409fa..973086ce 100644
    });
  
    // --------------------------------------------------------
-@@ -535,7 +537,8 @@ export function registerListItemRoutes(router: any) {
+@@ -587,7 +589,8 @@ export function registerListItemRoutes(router: any) {
      // direkter API-Aufruf).
      const validNames = validCategoryNames();
      const defaultCat = (validNames.includes('Sonstiges') ? 'Sonstiges' : validNames.at(-1)) ?? 'Sonstiges';
@@ -646,7 +648,7 @@ index b52409fa..973086ce 100644
  
      const vName  = str(req.body.name, 'name', { max: MAX_TITLE });
      const vQty   = str(req.body.quantity, 'quantity', { max: MAX_SHORT, required: false });
-@@ -555,6 +558,8 @@ export function registerListItemRoutes(router: any) {
+@@ -614,6 +617,8 @@ export function registerListItemRoutes(router: any) {
      const item = db.get()
        .prepare(`SELECT *, ${ESTIMATED_PRICE_SQL} FROM shopping_items WHERE id = ?`)
        .get(result.lastInsertRowid);
@@ -1374,10 +1376,10 @@ index 00000000..66e96908
 +});
 diff --git a/test/test-fork-shopping-item-memory-ui.js b/test/test-fork-shopping-item-memory-ui.js
 new file mode 100644
-index 00000000..afd6564b
+index 00000000..fcd68d5c
 --- /dev/null
 +++ b/test/test-fork-shopping-item-memory-ui.js
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,424 @@
 +/**
 + * Fork test (patch 0006): the client side of the per-list item memory -
 + * public/utils/shopping-item-memory.ts and its hooks in pages/shopping/
@@ -1724,6 +1726,19 @@ index 00000000..afd6564b
 +  const second = await calls(() => f.submit(), { 'POST /shopping/5/items': { data: item(10, 'Butter', 'Sonstiges') } });
 +  assert.deepEqual(second[0].body, { name: 'Butter', quantity: null, category: 'Sonstiges', category_chosen: true },
 +    'a category picked by hand is marked, so the server remembers it - even the default one');
++});
++
++test('under the filter of a shop, the planned shop goes along with the memory on', async () => {
++  setup();
++  shopping.state.shopFilter = 3;
++  try {
++    const f = form();
++    f.name.value = 'Butter';
++    const sent = await calls(() => f.submit(), { 'POST /shopping/5/items': { data: item(11, 'Butter', 'Milch') } });
++    assert.deepEqual(sent[0].body, { name: 'Butter', quantity: null, planned_store_id: 3 });
++  } finally {
++    shopping.state.shopFilter = 'all';
++  }
 +});
 +
 +test('after a picked suggestion, typing a name the list does not know puts the default back', async () => {

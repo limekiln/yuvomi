@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: limekiln <24456286+limekiln@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 20:46:32 +0100
-Subject: [PATCH 2/9] feat(screensaver): slide interval from
+Subject: [PATCH 1/8] feat(screensaver): slide interval from
  SCREENSAVER_SLIDE_SECONDS (default 30)
 
 The server sends slideSeconds (5-3600, invalid values fall back to 30
@@ -9,18 +9,19 @@ and are logged once) with the photo list; the component uses it and
 keeps upstream's 20 s for an answer without it.
 ---
  public/components/photo-screensaver.ts |   8 +-
- server/routes/screensaver.js           |  29 +++++-
+ server/routes/screensaver.js           |  31 +++++-
  test/test-screensaver-display-route.js | 115 +++++++++++++++++++++++
  test/test-screensaver-display.js       | 125 +++++++++++++++++++++++++
- 4 files changed, 275 insertions(+), 2 deletions(-)
+ test/test-screensaver.js               |   4 +-
+ 5 files changed, 279 insertions(+), 4 deletions(-)
  create mode 100644 test/test-screensaver-display-route.js
  create mode 100644 test/test-screensaver-display.js
 
 diff --git a/public/components/photo-screensaver.ts b/public/components/photo-screensaver.ts
-index 79ea36f2..36026c9b 100644
+index 31971809..e0b9c8e6 100644
 --- a/public/components/photo-screensaver.ts
 +++ b/public/components/photo-screensaver.ts
-@@ -21,6 +21,12 @@ function idleMs(): number {
+@@ -24,6 +24,12 @@ function idleMs(): number {
    return Math.max(30, Number.parseInt(document.documentElement.dataset.screensaverIdle || '300', 10) || 300) * 1000;
  }
  const SLIDE_MS = 20_000;
@@ -30,20 +31,20 @@ index 79ea36f2..36026c9b 100644
 +  const seconds = Number(data?.slideSeconds);
 +  return Number.isInteger(seconds) && seconds >= 5 && seconds <= 3600 ? seconds * 1000 : SLIDE_MS;
 +}
- 
- type Timer = ReturnType<typeof setTimeout> | undefined;
- type Photo = { id: string; takenAt?: string | null; city?: string | null; country?: string | null };
-@@ -215,7 +221,7 @@ async function start(): Promise<boolean> {
-       if (clock) clock.dataset.position = String((index + 2) % 4);
-     };
-     show();
--    slideTimer = setInterval(show, SLIDE_MS);
-+    slideTimer = setInterval(show, slideMs(payload.data));
+ // A small batch goes round until this many slides (ten minutes) have passed: for an album, one
+ // request here can be many requests to Immich, and one of five photos would ask every 100 seconds.
+ const SLIDES_PER_BATCH = 30;
+@@ -242,7 +248,7 @@ async function start(byHand = false): Promise<boolean> {
+         return;
+       }
+       show();
+-    }, SLIDE_MS);
++    }, slideMs(payload.data));
      return true;
    } catch {
-     // Screensaver is optional; try again after one more idle period, without
+     // Screensaver is optional; knock again after one more idle period, without
 diff --git a/server/routes/screensaver.js b/server/routes/screensaver.js
-index d6a20b90..161a21ce 100644
+index 33c467ac..69b77da0 100644
 --- a/server/routes/screensaver.js
 +++ b/server/routes/screensaver.js
 @@ -28,6 +28,32 @@ function config() {
@@ -79,7 +80,16 @@ index d6a20b90..161a21ce 100644
  function cfgSet(key, value) {
    db.get().prepare(`INSERT INTO sync_config (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value,
-@@ -191,7 +217,7 @@ router.get('/photos', validateRequest(), async (_req, res) => {
+@@ -357,7 +383,7 @@ router.get('/photos', validateRequest(), async (_req, res) => {
+   if (!cfg.enabled) return res.json({ data: { enabled: false, photos: [] } });
+ 
+   try {
+-    if (cfg.albumId) return res.json({ data: { enabled: true, photos: await albumPhotos(cfg) } });
++    if (cfg.albumId) return res.json({ data: { enabled: true, photos: await albumPhotos(cfg), ...displaySettings() } });
+     const response = await immichFetch(immichUrl(cfg.baseUrl, '/search/random'), {
+       method: 'POST',
+       headers: { 'content-type': 'application/json', 'x-api-key': cfg.apiKey },
+@@ -374,7 +400,7 @@ router.get('/photos', validateRequest(), async (_req, res) => {
          city: asset.exifInfo?.city || null,
          country: asset.exifInfo?.country || null,
        }));
@@ -88,7 +98,7 @@ index d6a20b90..161a21ce 100644
    } catch (error) {
      log.warn('Could not load Immich screensaver photos:', error.message);
      res.status(502).json({ error: 'Immich is unavailable.', code: 502 });
-@@ -232,4 +258,5 @@ export function isScreensaverEnabled() {
+@@ -415,4 +441,5 @@ export function isScreensaverEnabled() {
  }
  
  export const __test = { config, immichUrl, staysOnServer };
@@ -346,3 +356,18 @@ index 00000000..7added71
 +    gesture();
 +  }
 +});
+diff --git a/test/test-screensaver.js b/test/test-screensaver.js
+index 22b94c7c..5d479d3d 100644
+--- a/test/test-screensaver.js
++++ b/test/test-screensaver.js
+@@ -568,7 +568,9 @@ test('eine leere Zeitleiste meldet keine Fotos, ohne den zweiten Eimer-Aufruf',
+     assert.equal(r.status, 200);
+     assert.deepEqual(r.body.data, { ok: true, photoCount: 0 });
+     assert.equal(immich.seen.length, 1, 'kein leerer Eimer vorhanden, der abgerufen werden koennte');
+-    assert.deepEqual((await call('GET', '/photos')).body.data, { enabled: true, photos: [] });
++    // Fork: the answer also carries the display settings.
++    const { enabled, photos } = (await call('GET', '/photos')).body.data;
++    assert.deepEqual({ enabled, photos }, { enabled: true, photos: [] });
+   } finally {
+     await call('PUT', '/config', { url: '', albumId: '', clearApiKey: true });
+     await immich.close();

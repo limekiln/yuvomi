@@ -124,9 +124,9 @@ jobs:
           # Browser side: the fork's own tests and upstream's, which the
           # patches must not break.
           node --loader ./test/test-browser-loader.mjs --test \
-            test/test-screensaver-refill.js \
             test/test-screensaver-display.js \
             test/test-screensaver-idle.js \
+            test/test-screensaver-next-batch.js \
             test/test-screensaver-device.js
           # Server side: the settings in the photo list, and upstream's route test.
           node --test \
@@ -141,6 +141,9 @@ jobs:
           node --test \
             test/test-fork-screensaver-hide-routes.js \
             test/test-fork-screensaver-no-repeats.js
+          # Patch 0009, browser side: when the next batch is asked for.
+          node --loader ./test/test-browser-loader.mjs --test \
+            test/test-fork-screensaver-no-repeats-ui.js
           # Patch 0009: switched off, the requests are the ones from before.
           SCREENSAVER_NO_REPEATS=false node --test \
             test/test-screensaver.js \
